@@ -1,0 +1,2837 @@
+###src/App.test.tsx
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MockedProvider, type MockedResponse } from '@apollo/client/testing';
+import { MemoryRouter } from 'react-router-dom';
+import { AppRoutes } from './App';
+import { AppProviders } from './AppProviders';
+import { SignedIn } from './test/render';
+import { CATEGORIES_QUERY, DASHBOARD_QUERY, TRANSACTION_QUERY, TRANSACTIONS_QUERY } from './graphql/operations';
+import { categories, transaction, yearMonths } from './test/fixtures';
+
+/** One Dashboard response for October 2026 with the given outcome and no categories. */
+function dashboardMock(outcomeMinor = 0): MockedResponse {
+  return {
+    request: { query: DASHBOARD_QUERY, variables: { month: '2026-10', year: 2026 } },
+    result: {
+      data: {
+        dashboard: {
+          month: '2026-10',
+          totalIncomeMinor: 0,
+          totalOutcomeMinor: outcomeMinor,
+          balanceMinor: -outcomeMinor,
+          byCategory: [],
+        },
+        yearSummary: { year: 2026, totalIncomeMinor: 0, totalOutcomeMinor: outcomeMinor, balanceMinor: -outcomeMinor, byCategory: [], byMonth: yearMonths(2026, { 10: -outcomeMinor }) },
+      },
+    },
+  };
+}
+
+const transactionsMock: MockedResponse = {
+  request: { query: TRANSACTIONS_QUERY, variables: { month: '2026-10', type: 'COST' } },
+  result: { data: { transactions: [] } },
+};
+
+const mocks: MockedResponse[] = [
+  dashboardMock(),
+  // Returning to the Dashboard refreshes it, so the navigation test needs a second response.
+  dashboardMock(),
+  {
+    request: { query: TRANSACTIONS_QUERY, variables: { month: '2026-10', type: 'COST' } },
+    result: { data: { transactions: [] } },
+  },
+  { request: { query: CATEGORIES_QUERY }, result: { data: { categories } } },
+  { request: { query: CATEGORIES_QUERY }, result: { data: { categories } } },
+  {
+    request: { query: TRANSACTION_QUERY, variables: { id: '5' } },
+    result: { data: { transaction: transaction({ id: '5', amountMinor: 1234 }) } },
+  },
+];
+
+/** October 2026's totals; the yearly panel shows its own, so amounts are looked up per period. */
+async function monthlyTotals() {
+  return within(await screen.findByRole('group', { name: 'October 2026 totals' }));
+}
+
+function renderApp(route: string, appMocks: MockedResponse[] = mocks) {
+  render(
+    <AppProviders>
+      <MockedProvider mocks={appMocks} addTypename={false}>
+        <SignedIn>
+          <MemoryRouter initialEntries={[route]}>
+            <AppRoutes />
+          </MemoryRouter>
+        </SignedIn>
+      </MockedProvider>
+    </AppProviders>,
+  );
+}
+
+describe('App navigation', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 20, 12, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('navigates between all pages from the persistent nav', async () => {
+    renderApp('/');
+    const nav = screen.getByRole('navigation', { name: 'Main' });
+    expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
+    expect(await screen.findByTestId('balance')).toHaveTextContent('$0.00');
+
+    await userEvent.click(screen.getByRole('link', { name: 'Transactions' }));
+    expect(await screen.findByRole('heading', { name: 'Transactions' })).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('link', { name: 'Add' }));
+    expect(await screen.findByRole('heading', { name: 'Add transaction' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Amount')).toHaveValue('');
+
+    await userEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+    expect(nav).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
+  });
+
+  it('opens the Import page with no file selected from the nav', async () => {
+    renderApp('/transactions/new');
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    await userEvent.click(screen.getByRole('link', { name: 'Import' }));
+
+    expect(await screen.findByRole('heading', { name: 'Import transactions' })).toBeInTheDocument();
+    expect(screen.getByLabelText('CSV file')).toBeInTheDocument();
+    expect(screen.queryByRole('status', { name: 'Import summary' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Import' })).toHaveAttribute('aria-current', 'page');
+  });
+
+  it('opens an empty form when clicking Add from the edit page', async () => {
+    renderApp('/transactions/5/edit');
+    await screen.findByRole('heading', { name: 'Edit transaction' });
+    expect(screen.getByLabelText('Amount')).toHaveValue('12.34');
+
+    await userEvent.click(screen.getByRole('link', { name: 'Add' }));
+
+    expect(await screen.findByRole('heading', { name: 'Add transaction' })).toBeInTheDocument();
+    expect(screen.getByLabelText('Amount')).toHaveValue('');
+  });
+
+  describe('Dashboard refresh', () => {
+    it('shows data changed elsewhere after returning to the Dashboard', async () => {
+      renderApp('/', [dashboardMock(5000), transactionsMock, dashboardMock(7000)]);
+      expect(await (await monthlyTotals()).findByText('$50.00')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('link', { name: 'Transactions' }));
+      await screen.findByRole('heading', { name: 'Transactions' });
+      await userEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+
+      expect(await (await monthlyTotals()).findByText('$70.00')).toBeInTheDocument();
+      expect((await monthlyTotals()).queryByText('$50.00')).not.toBeInTheDocument();
+    });
+
+    it('refreshes the monthly balance chart with the other figures', async () => {
+      renderApp('/', [dashboardMock(5000), dashboardMock(7000)]);
+      const values = async () => screen.findByRole('list', { name: 'Monthly balance 2026 values' });
+      expect(await within(await values()).findByText('October: -$50.00')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+
+      expect(await within(await values()).findByText('October: -$70.00')).toBeInTheDocument();
+    });
+
+    it('refreshes when Dashboard is clicked while already on it', async () => {
+      renderApp('/', [dashboardMock(5000), dashboardMock(7000)]);
+      expect(await (await monthlyTotals()).findByText('$50.00')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+
+      expect(await (await monthlyTotals()).findByText('$70.00')).toBeInTheDocument();
+    });
+
+    it('keeps the previous figures visible while refreshing', async () => {
+      renderApp('/', [dashboardMock(5000), { ...dashboardMock(7000), delay: 300 }]);
+      expect(await (await monthlyTotals()).findByText('$50.00')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+
+      expect(await screen.findByText('Refreshing…')).toBeInTheDocument();
+      expect((await monthlyTotals()).getByText('$50.00')).toBeInTheDocument();
+      expect(await (await monthlyTotals()).findByText('$70.00')).toBeInTheDocument();
+      expect(screen.queryByText('Refreshing…')).not.toBeInTheDocument();
+    });
+
+    it('shows the error and Retry when a refresh fails', async () => {
+      renderApp('/', [
+        dashboardMock(5000),
+        { request: dashboardMock().request, error: new Error('Network down') },
+      ]);
+      expect(await (await monthlyTotals()).findByText('$50.00')).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('link', { name: 'Dashboard' }));
+
+      expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the dashboard.');
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeInTheDocument();
+    });
+  });
+});
+
+###src/apollo.test.ts
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { CATEGORIES_QUERY } from './graphql/operations';
+import { createApolloClient, setUnauthorizedHandler } from './apollo';
+
+describe('Apollo client', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fetchMock.mockReset();
+    setUnauthorizedHandler(undefined);
+    document.cookie = 'XSRF-TOKEN=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+  });
+
+  it('sends the CSRF token with every request', async () => {
+    vi.stubGlobal('fetch', fetchMock);
+    document.cookie = 'XSRF-TOKEN=abc';
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ data: { categories: [] } }), { headers: { 'Content-Type': 'application/json' } }),
+    );
+
+    await createApolloClient().query({ query: CATEGORIES_QUERY });
+
+    const headers = new Headers(fetchMock.mock.calls[0][1]?.headers);
+    expect(headers.get('X-XSRF-TOKEN')).toBe('abc');
+    expect(fetchMock.mock.calls[0][1]?.credentials).toBe('same-origin');
+  });
+
+  it('reports a 401 response to the unauthorized handler', async () => {
+    vi.stubGlobal('fetch', fetchMock);
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 401 }));
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+
+    await expect(createApolloClient().query({ query: CATEGORIES_QUERY })).rejects.toThrow();
+
+    expect(handler).toHaveBeenCalledOnce();
+  });
+
+  it('does not treat other failures as an expired session', async () => {
+    vi.stubGlobal('fetch', fetchMock);
+    fetchMock.mockResolvedValueOnce(new Response('', { status: 500 }));
+    const handler = vi.fn();
+    setUnauthorizedHandler(handler);
+
+    await expect(createApolloClient().query({ query: CATEGORIES_QUERY })).rejects.toThrow();
+
+    expect(handler).not.toHaveBeenCalled();
+  });
+});
+
+###src/auth/AuthFlow.test.tsx
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { ApolloProvider } from '@apollo/client';
+import { MemoryRouter, useNavigate } from 'react-router-dom';
+import { AppRoutes } from '../App';
+import { AppProviders } from '../AppProviders';
+import { createApolloClient } from '../apollo';
+import { LocationProbe } from '../test/render';
+import { yearMonths } from '../test/fixtures';
+import { AuthProvider, SESSION_EXPIRED } from './AuthProvider';
+
+/**
+ * A stand-in for the backend: the session is a flag, GraphQL answers 401 without it, and
+ * ledger queries return empty data.
+ */
+class FakeBackend {
+  signedIn = false;
+  graphqlRequests = 0;
+
+  fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const url = String(input);
+    if (url === '/api/auth/me') {
+      return this.signedIn ? json(200, { username: 'eric.liu' }) : json(401);
+    }
+    if (url === '/api/auth/login') {
+      const { username, password } = JSON.parse(String(init?.body));
+      this.signedIn = username === 'eric.liu' && password === 'admin';
+      return this.signedIn ? json(200, { username }) : json(401, { message: 'Invalid username or password' });
+    }
+    if (url === '/api/auth/logout') {
+      this.signedIn = false;
+      return new Response(null, { status: 204 });
+    }
+    if (url === '/graphql') {
+      this.graphqlRequests += 1;
+      if (!this.signedIn) {
+        return new Response('', { status: 401 });
+      }
+      const { operationName, variables } = JSON.parse(String(init?.body));
+      return json(200, { data: ledgerData(operationName, variables) });
+    }
+    throw new Error(`Unexpected request ${url}`);
+  });
+}
+
+function json(status: number, body?: unknown) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function ledgerData(operationName: string, variables: { month: string; year: number }) {
+  const totals = { totalIncomeMinor: 0, totalOutcomeMinor: 0, balanceMinor: 0, byCategory: [] };
+  switch (operationName) {
+    case 'Dashboard':
+      return {
+        dashboard: { __typename: 'Dashboard', month: variables.month, ...totals },
+        yearSummary: {
+          __typename: 'YearSummary',
+          year: variables.year,
+          ...totals,
+          byMonth: yearMonths(variables.year).map((month) => ({ __typename: 'MonthBalance', ...month })),
+        },
+      };
+    case 'Transactions':
+      return { transactions: [] };
+    case 'Categories':
+      return { categories: [] };
+    default:
+      throw new Error(`Unexpected operation ${operationName}`);
+  }
+}
+
+function BackButton() {
+  const navigate = useNavigate();
+  return <button onClick={() => navigate(-1)}>Browser back</button>;
+}
+
+function renderApp(backend: FakeBackend, entries: string[]) {
+  vi.stubGlobal('fetch', backend.fetch);
+  render(
+    <AppProviders>
+      <ApolloProvider client={createApolloClient()}>
+        <MemoryRouter initialEntries={entries} initialIndex={entries.length - 1}>
+          <AuthProvider>
+            <AppRoutes />
+            <BackButton />
+            <LocationProbe />
+          </AuthProvider>
+        </MemoryRouter>
+      </ApolloProvider>
+    </AppProviders>,
+  );
+}
+
+async function signIn(password = 'admin') {
+  await userEvent.type(await screen.findByLabelText(/Username/), 'eric.liu');
+  await userEvent.type(screen.getByLabelText(/Password/), password);
+  await userEvent.click(screen.getByRole('button', { name: 'Sign in' }));
+}
+
+const location = () => screen.getByTestId('location');
+
+describe('Signing in and out', () => {
+  let backend: FakeBackend;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 20, 12, 0, 0));
+    backend = new FakeBackend();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  it('sends an anonymous visitor to Login and back to the page they asked for afterwards', async () => {
+    renderApp(backend, ['/transactions?month=2026-03']);
+
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(location()).toHaveTextContent(/^\/login$/);
+    expect(backend.graphqlRequests).toBe(0);
+
+    await signIn();
+
+    expect(await screen.findByRole('heading', { name: 'Transactions' })).toBeInTheDocument();
+    expect(location()).toHaveTextContent('/transactions?month=2026-03');
+    expect(screen.getByRole('navigation', { name: 'Main' })).toBeInTheDocument();
+  });
+
+  it('opens the Dashboard after signing in from the Login page and shows the user', async () => {
+    renderApp(backend, ['/login']);
+
+    await signIn();
+
+    expect(await screen.findByRole('heading', { name: 'Dashboard' })).toBeInTheDocument();
+    expect(screen.getByTestId('signed-in-user')).toHaveTextContent('eric.liu');
+    expect(screen.getByRole('button', { name: 'Log out' })).toBeInTheDocument();
+  });
+
+  it('stays on the Login page after a failed sign-in', async () => {
+    renderApp(backend, ['/login']);
+
+    await signIn('wrong');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid username or password');
+    expect(location()).toHaveTextContent(/^\/login$/);
+  });
+
+  it('shows the requested page straight away with a live session', async () => {
+    backend.signedIn = true;
+    renderApp(backend, ['/import']);
+
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(await screen.findByRole('heading', { name: 'Import transactions' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Sign in' })).not.toBeInTheDocument();
+  });
+
+  it('logs out to the Login page, and the ledger stays closed afterwards', async () => {
+    backend.signedIn = true;
+    renderApp(backend, ['/']);
+    await screen.findByRole('heading', { name: 'Dashboard' });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Log out' }));
+
+    expect(await screen.findByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(backend.signedIn).toBe(false);
+    expect(screen.queryByRole('navigation', { name: 'Main' })).not.toBeInTheDocument();
+  });
+
+  it('shows the Login page, not ledger data, on Back after logging out', async () => {
+    backend.signedIn = true;
+    renderApp(backend, ['/transactions?month=2026-10', '/']);
+    await screen.findByRole('heading', { name: 'Dashboard' });
+
+    await userEvent.click(screen.getByRole('button', { name: 'Log out' }));
+    await screen.findByRole('heading', { name: 'Sign in' });
+    await userEvent.click(screen.getByRole('button', { name: 'Browser back' }));
+
+    await waitFor(() => expect(location()).toHaveTextContent(/^\/login$/));
+    expect(screen.getByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { name: 'Transactions' })).not.toBeInTheDocument();
+  });
+
+  it('sends the user to Login when the session expires, then back to where they were', async () => {
+    backend.signedIn = true;
+    renderApp(backend, ['/transactions?month=2026-03']);
+    await screen.findByRole('heading', { name: 'Transactions' });
+
+    backend.signedIn = false; // e.g. 30 idle minutes, or a backend restart
+    await userEvent.click(screen.getByRole('button', { name: /previous month/i }));
+
+    expect(await screen.findByText(SESSION_EXPIRED)).toBeInTheDocument();
+    expect(location()).toHaveTextContent(/^\/login$/);
+
+    await signIn();
+
+    expect(await screen.findByRole('heading', { name: 'Transactions' })).toBeInTheDocument();
+    expect(location()).toHaveTextContent('/transactions?month=2026-02');
+  });
+});
+
+###src/auth/authApi.test.ts
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { fetchCurrentUser, InvalidCredentialsError, signIn, signOut } from './authApi';
+import { readCsrfToken } from './csrf';
+
+function json(status: number, body?: unknown) {
+  return new Response(body === undefined ? null : JSON.stringify(body), {
+    status,
+    headers: { 'Content-Type': 'application/json' },
+  });
+}
+
+function setCookie(value: string) {
+  document.cookie = value;
+}
+
+function clearCsrfCookie() {
+  document.cookie = 'XSRF-TOKEN=; expires=Thu, 01 Jan 1970 00:00:00 GMT';
+}
+
+describe('authApi', () => {
+  const fetchMock = vi.fn<typeof fetch>();
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', fetchMock);
+    setCookie('XSRF-TOKEN=token%2B1');
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    fetchMock.mockReset();
+    clearCsrfCookie();
+  });
+
+  it('reads the CSRF token from its cookie', () => {
+    expect(readCsrfToken()).toBe('token+1');
+    clearCsrfCookie();
+    expect(readCsrfToken()).toBeUndefined();
+  });
+
+  it('returns the signed-in username, or null without a session', async () => {
+    fetchMock.mockResolvedValueOnce(json(200, { username: 'eric.liu' }));
+    expect(await fetchCurrentUser()).toBe('eric.liu');
+
+    fetchMock.mockResolvedValueOnce(json(401));
+    expect(await fetchCurrentUser()).toBeNull();
+  });
+
+  it('signs in with JSON credentials and the CSRF header', async () => {
+    fetchMock.mockResolvedValueOnce(json(200, { username: 'eric.liu' }));
+
+    expect(await signIn('eric.liu', 'admin')).toBe('eric.liu');
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/auth/login');
+    expect(init?.method).toBe('POST');
+    expect(init?.credentials).toBe('same-origin');
+    expect(init?.headers).toMatchObject({ 'X-XSRF-TOKEN': 'token+1', 'Content-Type': 'application/json' });
+    expect(JSON.parse(init?.body as string)).toEqual({ username: 'eric.liu', password: 'admin' });
+  });
+
+  it('reports wrong credentials as InvalidCredentialsError', async () => {
+    fetchMock.mockResolvedValueOnce(json(401, { message: 'Invalid username or password' }));
+
+    await expect(signIn('eric.liu', 'wrong')).rejects.toBeInstanceOf(InvalidCredentialsError);
+  });
+
+  it('asks the backend for a CSRF token first when the browser has none', async () => {
+    clearCsrfCookie();
+    fetchMock.mockImplementationOnce(async () => {
+      setCookie('XSRF-TOKEN=fresh');
+      return json(401);
+    });
+    fetchMock.mockResolvedValueOnce(json(200, { username: 'eric.liu' }));
+
+    await signIn('eric.liu', 'admin');
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/auth/me');
+    expect(fetchMock.mock.calls[1][1]?.headers).toMatchObject({ 'X-XSRF-TOKEN': 'fresh' });
+  });
+
+  it('signs out with the CSRF header', async () => {
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    await signOut();
+
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('/api/auth/logout');
+    expect(init?.method).toBe('POST');
+    expect(init?.headers).toMatchObject({ 'X-XSRF-TOKEN': 'token+1' });
+  });
+});
+
+###src/components/MonthPicker.test.tsx
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MonthPicker } from './MonthPicker';
+import { useSelectedMonth } from '../hooks/useSelectedMonth';
+import { AppProviders } from '../AppProviders';
+
+function Harness() {
+  const [month, setMonth] = useSelectedMonth();
+  const location = useLocation();
+  return (
+    <>
+      <MonthPicker month={month} onChange={setMonth} />
+      <output data-testid="search">{location.search}</output>
+    </>
+  );
+}
+
+function renderAt(route: string) {
+  render(
+    <AppProviders>
+      <MemoryRouter initialEntries={[route]}>
+        <Harness />
+      </MemoryRouter>
+    </AppProviders>,
+  );
+}
+
+describe('useSelectedMonth + MonthPicker', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 20, 12, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('defaults to the current month', () => {
+    renderAt('/transactions');
+    expect(screen.getByText('October 2026')).toBeInTheDocument();
+  });
+
+  it('reads the month from the URL', () => {
+    renderAt('/transactions?month=2025-03');
+    expect(screen.getByText('March 2025')).toBeInTheDocument();
+  });
+
+  it('steps back a month and updates the URL', async () => {
+    renderAt('/transactions?type=ALL');
+    await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+
+    expect(screen.getByText('September 2026')).toBeInTheDocument();
+    expect(screen.getByTestId('search').textContent).toContain('month=2026-09');
+    expect(screen.getByTestId('search').textContent).toContain('type=ALL');
+  });
+
+  it('steps across a year boundary', async () => {
+    renderAt('/?month=2026-01');
+    await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+    expect(screen.getByText('December 2025')).toBeInTheDocument();
+  });
+
+  it('jumps to a month with the picker', async () => {
+    renderAt('/transactions?type=ALL');
+    await userEvent.click(screen.getByRole('button', { name: 'October 2026' }));
+
+    const picker = await screen.findByRole('dialog');
+    await userEvent.click(within(picker).getByRole('button', { name: /switch to year view/ }));
+    await userEvent.click(await within(picker).findByRole('radio', { name: '2025' }));
+    await userEvent.click(await within(picker).findByRole('radio', { name: 'March' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'March 2025' })).toBeInTheDocument();
+    expect(screen.getByTestId('search').textContent).toContain('month=2025-03');
+    expect(screen.getByTestId('search').textContent).toContain('type=ALL');
+  });
+
+  it('opens the picker on the selected month', async () => {
+    renderAt('/transactions');
+    await userEvent.click(screen.getByRole('button', { name: 'October 2026' }));
+
+    const picker = await screen.findByRole('dialog');
+    expect(within(picker).getByText(/2026/)).toBeInTheDocument();
+    expect(within(picker).getByRole('radio', { name: 'October' })).toHaveAttribute('aria-checked', 'true');
+    expect(within(picker).getByRole('radio', { name: 'September' })).toHaveAttribute('aria-checked', 'false');
+  });
+});
+
+###src/components/Status.test.tsx
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { ErrorState, Loading } from './Status';
+
+describe('Status components', () => {
+  it('shows a loading indicator', () => {
+    render(<Loading />);
+    expect(screen.getByRole('status')).toHaveTextContent('Loading');
+  });
+
+  it('retry triggers the refetch callback', async () => {
+    const onRetry = vi.fn();
+    render(<ErrorState onRetry={onRetry} />);
+
+    expect(screen.getByRole('alert')).toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+});
+
+###src/lib/balanceChart.test.ts
+import { describe, expect, it } from 'vitest';
+import { FALLBACK_BOUND, monthlyBalancePoints, symmetricBound } from './balanceChart';
+import { yearMonths } from '../test/fixtures';
+
+describe('monthlyBalancePoints', () => {
+  it('plots all twelve months of a past year', () => {
+    const points = monthlyBalancePoints(yearMonths(2025, { 1: 350000, 3: -1999 }), 2025, '2026-11');
+    expect(points).toEqual([350000, 0, -1999, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+  });
+
+  it('stops at the current month in the current year', () => {
+    const points = monthlyBalancePoints(yearMonths(2026, { 11: 500, 12: 900 }), 2026, '2026-11');
+    expect(points).toHaveLength(12);
+    expect(points[10]).toBe(500);
+    expect(points[11]).toBeNull();
+  });
+
+  it('has no points for a future year', () => {
+    expect(monthlyBalancePoints(yearMonths(2027), 2027, '2026-11')).toEqual(Array(12).fill(null));
+  });
+
+  it('plots a month with no transactions at zero', () => {
+    const points = monthlyBalancePoints(yearMonths(2025, { 2: 100 }), 2025, '2026-11');
+    expect(points[0]).toBe(0);
+  });
+
+  it('plots a month missing from the summary at zero', () => {
+    expect(monthlyBalancePoints([], 2025, '2026-11')).toEqual(Array(12).fill(0));
+  });
+});
+
+describe('symmetricBound', () => {
+  it('covers the largest surplus or deficit with a nice step', () => {
+    const bound = symmetricBound([350000, -12000]);
+    expect(bound).toBeGreaterThanOrEqual(3500);
+    expect(bound).toBe(5000);
+  });
+
+  it('uses the deficit when it is the largest', () => {
+    expect(symmetricBound([1000, -1999])).toBe(20);
+  });
+
+  it('keeps an exact nice value', () => {
+    expect(symmetricBound([25000])).toBe(250);
+  });
+
+  it('falls back when every month is zero or unplotted', () => {
+    expect(symmetricBound([0, 0, null])).toBe(FALLBACK_BOUND);
+    expect(symmetricBound(Array(12).fill(null))).toBe(FALLBACK_BOUND);
+  });
+
+  it('is still positive with surpluses only, so the axis reaches below zero', () => {
+    const bound = symmetricBound([100, 300]);
+    expect(bound).toBe(5);
+    expect(-bound).toBeLessThan(0);
+  });
+
+  it('handles amounts below one major unit', () => {
+    expect(symmetricBound([-7])).toBe(0.1);
+  });
+});
+
+###src/lib/chart.test.ts
+import { describe, expect, it } from 'vitest';
+import type { CategoryTotal, TransactionType } from '../graphql/operations';
+import { SLICE_COLORS, colorsByGroup, groupByPrefix, isSmallShare, oneGroupPerCategory } from './chart';
+
+let nextId = 1;
+function total(name: string, totalMinor: number, type: TransactionType = 'COST'): CategoryTotal {
+  return { category: { id: String(nextId++), name }, type, totalMinor };
+}
+
+describe('groupByPrefix', () => {
+  it('combines categories with the same prefix', () => {
+    const groups = groupByPrefix([total('EN - Lottery', 5000), total('EN - Sports', 10000)], 'COST');
+
+    expect(groups).toHaveLength(1);
+    expect(groups[0]).toMatchObject({ key: 'EN', label: 'EN', value: 15000 });
+    expect(groups[0].categories.map((category) => [category.name, category.value])).toEqual([
+      ['EN - Sports', 10000],
+      ['EN - Lottery', 5000],
+    ]);
+  });
+
+  it('orders groups by their combined amount', () => {
+    const groups = groupByPrefix(
+      [total('FO - Groceries', 10000), total('EN - Sports', 6000), total('EN - Lottery', 5000)],
+      'COST',
+    );
+
+    expect(groups.map((group) => [group.key, group.value])).toEqual([
+      ['EN', 11000],
+      ['FO', 10000],
+    ]);
+  });
+
+  it('orders equal groups and equal categories by name', () => {
+    const groups = groupByPrefix(
+      [total('HO - Plants', 100), total('FO - Groceries', 200), total('HO - Gifts', 100)],
+      'COST',
+    );
+
+    expect(groups.map((group) => group.key)).toEqual(['FO', 'HO']);
+    expect(groups[1].categories.map((category) => category.name)).toEqual(['HO - Gifts', 'HO - Plants']);
+  });
+
+  it('keeps a category without a prefix as its own group', () => {
+    const groups = groupByPrefix([total('Misc', 300), total('EN - Books', 200)], 'COST');
+
+    expect(groups.map((group) => group.label)).toEqual(['Misc', 'EN']);
+  });
+
+  it('groups costs and earnings separately', () => {
+    const byCategory = [total('HO - Household Supplies', 800, 'COST'), total('HO - Household Supplies', 200, 'EARNING')];
+
+    expect(groupByPrefix(byCategory, 'COST').map((group) => group.value)).toEqual([800]);
+    expect(groupByPrefix(byCategory, 'EARNING').map((group) => group.value)).toEqual([200]);
+  });
+
+  it('splits only on the first " - "', () => {
+    const groups = groupByPrefix([total('HO - Phone - Internet', 100)], 'COST');
+
+    expect(groups[0].key).toBe('HO');
+    expect(groups[0].categories[0].name).toBe('HO - Phone - Internet');
+  });
+});
+
+describe('oneGroupPerCategory', () => {
+  it('keeps each earning category as its own group, ordered by amount', () => {
+    const sa = total('IN - Sa', 350000, 'EARNING');
+    const bo = total('IN - Bo', 5000, 'EARNING');
+
+    const groups = oneGroupPerCategory([bo, sa, total('FO - Groceries', 100)], 'EARNING');
+
+    expect(groups.map((group) => [group.key, group.label, group.value])).toEqual([
+      [sa.category.id, 'IN - Sa', 350000],
+      [bo.category.id, 'IN - Bo', 5000],
+    ]);
+    expect(groups[0].categories).toEqual([{ id: sa.category.id, name: 'IN - Sa', value: 350000 }]);
+  });
+});
+
+describe('colorsByGroup', () => {
+  it('follows the yearly group order', () => {
+    const colors = colorsByGroup([{ key: 'HO' }, { key: 'FO' }, { key: 'EN' }]);
+    expect(colors.get('HO')).toBe(SLICE_COLORS[0]);
+    expect(colors.get('FO')).toBe(SLICE_COLORS[1]);
+    expect(colors.get('EN')).toBe(SLICE_COLORS[2]);
+  });
+
+  it("gives a month's groups the same colours as in the year", () => {
+    const colors = colorsByGroup([{ key: 'HO' }, { key: 'FO' }, { key: 'EN' }]);
+    const month = [{ key: 'EN' }, { key: 'HO' }];
+    expect(month.map((group) => colors.get(group.key))).toEqual([SLICE_COLORS[2], SLICE_COLORS[0]]);
+  });
+
+  it('keeps the first 12 groups distinct', () => {
+    const colors = colorsByGroup(Array.from({ length: 12 }, (_, index) => ({ key: `G${index}` })));
+    expect(new Set(colors.values()).size).toBe(12);
+  });
+});
+
+describe('isSmallShare', () => {
+  it.each([
+    [4, 100, true],
+    [5, 100, false],
+    [1, 100000, true],
+    [75, 100, false],
+  ])('%d of %d is small: %s', (value, total, expected) => {
+    expect(isSmallShare(value, total)).toBe(expected);
+  });
+});
+
+###src/lib/decodeCsv.test.ts
+import { describe, expect, it } from 'vitest';
+import { decodeCsvBytes, decodeCsvFile, MAX_IMPORT_BYTES } from './decodeCsv';
+
+const utf8 = (text: string) => new TextEncoder().encode(text);
+
+/** "2026/9/5,124.01,食-食材" encoded as GB18030 (as Excel saves CSV on Chinese Windows). */
+const GB18030_ROW = Uint8Array.from([
+  0x32, 0x30, 0x32, 0x36, 0x2f, 0x39, 0x2f, 0x35, 0x2c, 0x31, 0x32, 0x34, 0x2e, 0x30, 0x31, 0x2c, 0xca, 0xb3, 0x2d,
+  0xca, 0xb3, 0xb2, 0xc4,
+]);
+
+describe('decodeCsvBytes', () => {
+  it('reads UTF-8 without a BOM', () => {
+    expect(decodeCsvBytes(utf8('2026/9/4,$27.25,住-日杂'))).toEqual({ text: '2026/9/4,$27.25,住-日杂', encoding: 'UTF-8' });
+  });
+
+  it('drops a UTF-8 BOM', () => {
+    const bytes = Uint8Array.from([0xef, 0xbb, 0xbf, ...utf8('食-EO')]);
+    expect(decodeCsvBytes(bytes)).toEqual({ text: '食-EO', encoding: 'UTF-8' });
+  });
+
+  it('falls back to GB18030 for bytes that are not UTF-8', () => {
+    expect(decodeCsvBytes(GB18030_ROW)).toEqual({ text: '2026/9/5,124.01,食-食材', encoding: 'GB18030' });
+  });
+});
+
+describe('decodeCsvFile', () => {
+  it('decodes a file', async () => {
+    await expect(decodeCsvFile(new Blob([utf8('行-汽油')]))).resolves.toEqual({ ok: true, text: '行-汽油', encoding: 'UTF-8' });
+  });
+
+  it('rejects a file over 2 MB', async () => {
+    const result = await decodeCsvFile(new Blob([new Uint8Array(MAX_IMPORT_BYTES + 1)]));
+    expect(result.ok).toBe(false);
+  });
+});
+
+###src/lib/money.test.ts
+import { describe, expect, it } from 'vitest';
+import { formatMinor, formatShare, minorToMajorInput, parseMajorToMinor } from './money';
+
+describe('parseMajorToMinor', () => {
+  it.each([
+    ['19.99', 1999],
+    ['3500', 350000],
+    ['0.1', 10],
+    ['0.01', 1],
+    ['  7.5 ', 750],
+    ['90071992547409.91', Number.MAX_SAFE_INTEGER],
+  ])('parses %s to %d', (input, expected) => {
+    expect(parseMajorToMinor(input)).toEqual({ ok: true, minor: expected });
+  });
+
+  it.each(['0', '0.00', '-1', '1.999', 'abc', '', '1,000', '1e3', '.5', '90071992547409.92'])(
+    'rejects %j',
+    (input) => {
+      expect(parseMajorToMinor(input).ok).toBe(false);
+    },
+  );
+
+  it('explains too many decimal places', () => {
+    expect(parseMajorToMinor('1.999')).toEqual({ ok: false, error: 'Use at most two decimal places' });
+  });
+});
+
+describe('formatMinor', () => {
+  it('formats positive amounts', () => {
+    expect(formatMinor(1999, 'USD')).toBe('$19.99');
+  });
+
+  it('formats negative amounts', () => {
+    expect(formatMinor(-1500, 'USD')).toBe('-$15.00');
+  });
+
+  it('formats zero', () => {
+    expect(formatMinor(0, 'USD')).toBe('$0.00');
+  });
+});
+
+describe('minorToMajorInput', () => {
+  it.each([
+    [1999, '19.99'],
+    [5, '0.05'],
+    [350000, '3500.00'],
+  ])('converts %d to %s', (minor, expected) => {
+    expect(minorToMajorInput(minor)).toBe(expected);
+  });
+});
+
+describe('formatShare', () => {
+  it.each([
+    [5000, 20000, '25%'],
+    [20000, 32000, '63%'],
+    [12000, 32000, '38%'],
+    [1, 100000, '<1%'],
+    [99999, 100000, '100%'],
+    [32000, 32000, '100%'],
+    [Number.MAX_SAFE_INTEGER, Number.MAX_SAFE_INTEGER, '100%'],
+  ])('formats %d of %d as %s', (value, total, expected) => {
+    expect(formatShare(value, total)).toBe(expected);
+  });
+});
+
+###src/pages/DashboardPage.test.tsx
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { MockedResponse } from '@apollo/client/testing';
+import { pieClasses } from '@mui/x-charts/PieChart';
+import { DashboardPage } from './DashboardPage';
+import { DASHBOARD_QUERY, type Category, type Dashboard, type YearSummary } from '../graphql/operations';
+import { renderPage } from '../test/render';
+import { groceries, salary, utilities, yearMonths } from '../test/fixtures';
+
+const bonus: Category = { id: '11', name: 'IN - Bo' };
+const sports: Category = { id: '20', name: 'EN - Sports' };
+const lottery: Category = { id: '21', name: 'EN - Lottery' };
+const household: Category = { id: '22', name: 'HO - Household Supplies' };
+
+function dashboardMock(
+  dashboard: Partial<Dashboard>,
+  month = '2026-10',
+  yearSummary: Partial<YearSummary> = {},
+): MockedResponse {
+  const year = Number(month.slice(0, 4));
+  return {
+    request: { query: DASHBOARD_QUERY, variables: { month, year } },
+    result: {
+      data: {
+        dashboard: {
+          month,
+          totalIncomeMinor: 0,
+          totalOutcomeMinor: 0,
+          balanceMinor: 0,
+          byCategory: [],
+          ...dashboard,
+        },
+        yearSummary: {
+          year,
+          totalIncomeMinor: 0,
+          totalOutcomeMinor: 0,
+          balanceMinor: 0,
+          byCategory: [],
+          byMonth: yearMonths(year),
+          ...yearSummary,
+        },
+      },
+    },
+  };
+}
+
+const mixedMonth = dashboardMock({
+  totalIncomeMinor: 350000,
+  totalOutcomeMinor: 17000,
+  balanceMinor: 333000,
+  byCategory: [
+    { category: utilities, type: 'COST', totalMinor: 12000 },
+    { category: groceries, type: 'COST', totalMinor: 5000 },
+    { category: salary, type: 'EARNING', totalMinor: 350000 },
+  ],
+});
+
+/** October has 5000 in groceries; the whole year has 20000 in groceries and 12000 in utilities. */
+const octoberAndYear = dashboardMock(
+  { totalOutcomeMinor: 5000, balanceMinor: -5000, byCategory: [{ category: groceries, type: 'COST', totalMinor: 5000 }] },
+  '2026-10',
+  {
+    totalOutcomeMinor: 32000,
+    byCategory: [
+      { category: groceries, type: 'COST', totalMinor: 20000 },
+      { category: utilities, type: 'COST', totalMinor: 12000 },
+    ],
+  },
+);
+
+/** The group rows of a chart's breakdown list, without the nested category rows. */
+function getGroupRows(heading: string) {
+  const list = screen.getByRole('list', { name: `${heading} breakdown` });
+  return Array.from(list.children).map((li) => li.querySelector('.breakdown__row') as HTMLElement);
+}
+
+/** The category rows listed beneath a group in one chart. */
+function categoryRows(heading: string, group: string) {
+  const chart = screen.getByRole('region', { name: heading });
+  return within(within(chart).getByRole('list', { name: `${group} categories` })).getAllByRole('listitem');
+}
+
+function swatchColor(heading: string, group: string) {
+  const row = getGroupRows(heading).find((r) => r.textContent?.startsWith(group));
+  return within(row!).getByTestId('swatch').style.background;
+}
+
+/** The value of one totals card, e.g. the "2026" panel's Balance. */
+function totalsCard(period: string, label: 'Income' | 'Outcome' | 'Balance') {
+  const totals = screen.getByRole('group', { name: `${period} totals` });
+  const card = within(totals).getByText(label).closest('.total-card') as HTMLElement;
+  return card.querySelector('.total-card__value') as HTMLElement;
+}
+
+function sliceLabels(heading: string) {
+  // Hidden labels (slices under 5%) render as empty text, so only the shown ones are listed.
+  return Array.from(screen.getByRole('region', { name: heading }).querySelectorAll(`.${pieClasses.arcLabel}`))
+    .map((label) => label.textContent)
+    .filter(Boolean);
+}
+
+describe('DashboardPage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 20, 12, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('shows totals and the spending breakdown for the current month', async () => {
+    renderPage(<DashboardPage />, { mocks: [mixedMonth] });
+
+    expect(await screen.findByText('$3,500.00')).toBeInTheDocument();
+    expect(screen.getByText('$170.00')).toBeInTheDocument();
+    expect(screen.getByTestId('balance')).toHaveTextContent('$3,330.00');
+    expect(screen.getByRole('heading', { name: 'October 2026' })).toBeInTheDocument();
+
+    const rows = getGroupRows('October 2026');
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent('HO');
+    expect(rows[0]).toHaveTextContent('$120.00');
+    expect(rows[1]).toHaveTextContent('FO');
+    expect(rows[1]).toHaveTextContent('$50.00');
+    expect(categoryRows('October 2026', 'HO')[0]).toHaveTextContent('HO - Phone & Internet');
+    expect(categoryRows('October 2026', 'FO')[0]).toHaveTextContent('FO - Groceries');
+  });
+
+  it('switches the chart to earnings', async () => {
+    renderPage(<DashboardPage />, { mocks: [mixedMonth] });
+    await screen.findByTestId('balance');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+    const rows = getGroupRows('October 2026');
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toHaveTextContent('IN - Sa');
+    expect(rows[0]).toHaveTextContent('$3,500.00');
+  });
+
+  it('shows an empty state when there is no data for the selected type', async () => {
+    renderPage(<DashboardPage />, { mocks: [dashboardMock({})] });
+
+    expect(await screen.findByText('No costs recorded this month')).toBeInTheDocument();
+    expect(screen.queryByRole('list', { name: 'October 2026 breakdown' })).not.toBeInTheDocument();
+  });
+
+  it('marks a negative balance', async () => {
+    renderPage(<DashboardPage />, {
+      mocks: [dashboardMock({ totalIncomeMinor: 1000, totalOutcomeMinor: 2500, balanceMinor: -1500 })],
+    });
+
+    const balance = await screen.findByTestId('balance');
+    expect(balance).toHaveTextContent('-$15.00');
+    expect(balance).toHaveClass('amount--negative');
+  });
+
+  it('shows an error with retry when the backend is unavailable', async () => {
+    renderPage(<DashboardPage />, {
+      mocks: [
+        { request: { query: DASHBOARD_QUERY, variables: { month: '2026-10', year: 2026 } }, error: new Error('Network down') },
+        mixedMonth,
+      ],
+    });
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not load the dashboard.');
+    await userEvent.click(screen.getByRole('button', { name: 'Retry' }));
+
+    expect(await screen.findByTestId('balance')).toHaveTextContent('$3,330.00');
+  });
+
+  describe('yearly chart', () => {
+    it('shows the month and the year side by side', async () => {
+      renderPage(<DashboardPage />, { mocks: [octoberAndYear] });
+      await screen.findByTestId('balance');
+
+      expect(screen.getByRole('heading', { name: '2026' })).toBeInTheDocument();
+      const month = getGroupRows('October 2026');
+      expect(month).toHaveLength(1);
+      expect(month[0]).toHaveTextContent('FO');
+      expect(month[0]).toHaveTextContent('$50.00');
+
+      const year = getGroupRows('2026');
+      expect(year).toHaveLength(2);
+      expect(year[0]).toHaveTextContent('FO');
+      expect(year[0]).toHaveTextContent('$200.00');
+      expect(year[1]).toHaveTextContent('HO');
+      expect(year[1]).toHaveTextContent('$120.00');
+    });
+
+    it('switches both charts to earnings', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock(
+            { totalIncomeMinor: 350000, byCategory: [{ category: salary, type: 'EARNING', totalMinor: 350000 }] },
+            '2026-10',
+            {
+              totalIncomeMinor: 4250000,
+              byCategory: [
+                { category: groceries, type: 'COST', totalMinor: 20000 },
+                { category: salary, type: 'EARNING', totalMinor: 4200000 },
+                { category: bonus, type: 'EARNING', totalMinor: 50000 },
+              ],
+            },
+          ),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      expect(getGroupRows('October 2026').map((row) => row.textContent)).toEqual([
+        expect.stringContaining('IN - Sa'),
+      ]);
+      expect(getGroupRows('2026').map((row) => row.textContent)).toEqual([
+        expect.stringContaining('IN - Sa'),
+        expect.stringContaining('IN - Bo'),
+      ]);
+    });
+
+    it('shows the year when the month has no costs', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({}, '2026-10', {
+            totalOutcomeMinor: 20000,
+            byCategory: [{ category: groceries, type: 'COST', totalMinor: 20000 }],
+          }),
+        ],
+      });
+
+      expect(await screen.findByText('No costs recorded this month')).toBeInTheDocument();
+      expect(getGroupRows('2026')).toHaveLength(1);
+      expect(screen.queryByText('No costs recorded this year')).not.toBeInTheDocument();
+    });
+
+    it('shows its own empty state', async () => {
+      renderPage(<DashboardPage />, { mocks: [dashboardMock({})] });
+
+      expect(await screen.findByText('No costs recorded this year')).toBeInTheDocument();
+    });
+
+    it('uses the same colour for a category in both charts and across months of the year', async () => {
+      const year = {
+        totalOutcomeMinor: 32000,
+        byCategory: [
+          { category: utilities, type: 'COST' as const, totalMinor: 20000 },
+          { category: groceries, type: 'COST' as const, totalMinor: 12000 },
+        ],
+      };
+      renderPage(<DashboardPage />, {
+        route: '/?month=2026-10',
+        mocks: [
+          dashboardMock(
+            { totalOutcomeMinor: 5000, byCategory: [{ category: groceries, type: 'COST', totalMinor: 5000 }] },
+            '2026-10',
+            year,
+          ),
+          dashboardMock(
+            {
+              totalOutcomeMinor: 9000,
+              byCategory: [
+                { category: groceries, type: 'COST', totalMinor: 7000 },
+                { category: utilities, type: 'COST', totalMinor: 2000 },
+              ],
+            },
+            '2026-09',
+            year,
+          ),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      const octoberColor = swatchColor('October 2026', 'FO');
+      expect(octoberColor).not.toBe('');
+      expect(swatchColor('2026', 'FO')).toBe(octoberColor);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+      await screen.findByRole('heading', { name: 'September 2026' });
+
+      expect(swatchColor('September 2026', 'FO')).toBe(octoberColor);
+      expect(swatchColor('September 2026', 'HO')).not.toBe(octoberColor);
+    });
+
+    it('requests the previous year when stepping from January to December', async () => {
+      renderPage(<DashboardPage />, {
+        route: '/?month=2026-01',
+        mocks: [dashboardMock({}, '2026-01'), dashboardMock({}, '2025-12')],
+      });
+      expect(await screen.findByRole('heading', { name: '2026' })).toBeInTheDocument();
+
+      await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+
+      expect(await screen.findByRole('heading', { name: '2025' })).toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'December 2025' })).toBeInTheDocument();
+    });
+  });
+
+  describe('slice percentages', () => {
+    it("labels each slice with its share of the month's costs", async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalOutcomeMinor: 20000,
+            byCategory: [
+              { category: utilities, type: 'COST', totalMinor: 15000 },
+              { category: groceries, type: 'COST', totalMinor: 5000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      expect(sliceLabels('October 2026')).toEqual(['75%', '25%']);
+      const rows = getGroupRows('October 2026');
+      expect(rows[0]).toHaveTextContent('$150.00');
+      expect(rows[0]).toHaveTextContent('75%');
+      expect(rows[1]).toHaveTextContent('$50.00');
+      expect(rows[1]).toHaveTextContent('25%');
+    });
+
+    it('rounds to whole percentages', async () => {
+      renderPage(<DashboardPage />, { mocks: [octoberAndYear] });
+      await screen.findByTestId('balance');
+
+      expect(sliceLabels('2026')).toEqual(['63%', '38%']);
+      expect(getGroupRows('2026').map((row) => row.textContent)).toEqual([
+        expect.stringContaining('63%'),
+        expect.stringContaining('38%'),
+      ]);
+    });
+
+    it('shows a tiny share as <1% in the list and leaves it unlabelled on the pie', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalOutcomeMinor: 100000,
+            byCategory: [
+              { category: utilities, type: 'COST', totalMinor: 99999 },
+              { category: groceries, type: 'COST', totalMinor: 1 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      expect(sliceLabels('October 2026')).toEqual(['100%']);
+      const rows = getGroupRows('October 2026');
+      expect(rows[0]).toHaveTextContent('100%');
+      expect(rows[1]).toHaveTextContent('<1%');
+    });
+
+    it('recalculates against the earnings total after switching', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalIncomeMinor: 40000,
+            totalOutcomeMinor: 5000,
+            byCategory: [
+              { category: groceries, type: 'COST', totalMinor: 5000 },
+              { category: salary, type: 'EARNING', totalMinor: 30000 },
+              { category: household, type: 'EARNING', totalMinor: 10000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+      expect(sliceLabels('October 2026')).toEqual(['100%']);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      expect(sliceLabels('October 2026')).toEqual(['75%', '25%']);
+    });
+  });
+
+  describe('category groups', () => {
+    it('combines categories with the same prefix into one slice', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalOutcomeMinor: 15000,
+            byCategory: [
+              { category: sports, type: 'COST', totalMinor: 10000 },
+              { category: lottery, type: 'COST', totalMinor: 5000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      expect(sliceLabels('October 2026')).toEqual(['100%']);
+      const rows = getGroupRows('October 2026');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toHaveTextContent('EN');
+      expect(rows[0]).toHaveTextContent('$150.00');
+      const categories = categoryRows('October 2026', 'EN');
+      expect(categories.map((li) => li.textContent)).toEqual([
+        expect.stringContaining('EN - Sports'),
+        expect.stringContaining('EN - Lottery'),
+      ]);
+      expect(categories[0]).toHaveTextContent('$100.00');
+      expect(categories[1]).toHaveTextContent('$50.00');
+      expect(categories[0]).not.toHaveTextContent('%');
+    });
+
+    it('orders groups by their combined amount', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalOutcomeMinor: 21000,
+            byCategory: [
+              { category: groceries, type: 'COST', totalMinor: 10000 },
+              { category: sports, type: 'COST', totalMinor: 6000 },
+              { category: lottery, type: 'COST', totalMinor: 5000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      const rows = getGroupRows('October 2026');
+      expect(rows[0]).toHaveTextContent('EN');
+      expect(rows[0]).toHaveTextContent('$110.00');
+      expect(rows[1]).toHaveTextContent('FO');
+      expect(rows[1]).toHaveTextContent('$100.00');
+    });
+
+    it('shows the percentage of a combined group', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalOutcomeMinor: 10000,
+            byCategory: [
+              { category: groceries, type: 'COST', totalMinor: 4000 },
+              { category: sports, type: 'COST', totalMinor: 3000 },
+              { category: lottery, type: 'COST', totalMinor: 3000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      expect(sliceLabels('October 2026')).toEqual(['60%', '40%']);
+      expect(getGroupRows('October 2026').map((row) => row.textContent)).toEqual([
+        expect.stringMatching(/^EN.*60%$/),
+        expect.stringMatching(/^FO.*40%$/),
+      ]);
+    });
+
+    it('does not group earnings', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalIncomeMinor: 355000,
+            byCategory: [
+              { category: salary, type: 'EARNING', totalMinor: 350000 },
+              { category: bonus, type: 'EARNING', totalMinor: 5000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      const rows = getGroupRows('October 2026');
+      expect(rows.map((row) => row.textContent)).toEqual([
+        expect.stringMatching(/^IN - Sa\$3,500\.00/),
+        expect.stringMatching(/^IN - Bo\$50\.00/),
+      ]);
+      expect(rows[0]).toHaveTextContent('99%');
+      expect(rows[1]).toHaveTextContent('1%');
+      expect(within(screen.getByRole('region', { name: 'October 2026' })).queryByRole('list', { name: /categories$/ })).toBeNull();
+    });
+
+    it('groups a category used for both types only under costs', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({
+            totalIncomeMinor: 200,
+            totalOutcomeMinor: 800,
+            byCategory: [
+              { category: household, type: 'COST', totalMinor: 800 },
+              { category: household, type: 'EARNING', totalMinor: 200 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+      expect(getGroupRows('October 2026')[0]).toHaveTextContent(/^HO\$8\.00/);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      expect(getGroupRows('October 2026')[0]).toHaveTextContent(/^HO - Household Supplies\$2\.00/);
+    });
+
+    it('uses the same group colour in both charts and for its categories', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock(
+            { totalOutcomeMinor: 5000, byCategory: [{ category: sports, type: 'COST', totalMinor: 5000 }] },
+            '2026-10',
+            {
+              totalOutcomeMinor: 32000,
+              byCategory: [
+                { category: groceries, type: 'COST', totalMinor: 20000 },
+                { category: sports, type: 'COST', totalMinor: 7000 },
+                { category: lottery, type: 'COST', totalMinor: 5000 },
+              ],
+            },
+          ),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      const monthColor = swatchColor('October 2026', 'EN');
+      expect(swatchColor('2026', 'EN')).toBe(monthColor);
+      expect(swatchColor('2026', 'FO')).not.toBe(monthColor);
+      const categorySwatch = categoryRows('2026', 'EN')[0].querySelector('.swatch') as HTMLElement;
+      expect(categorySwatch.style.background).toBe(monthColor);
+    });
+  });
+
+  describe('yearly totals', () => {
+    it("shows the year's figures under the year heading", async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock(
+            {
+              totalIncomeMinor: 350000,
+              totalOutcomeMinor: 5000,
+              balanceMinor: 345000,
+              byCategory: [{ category: groceries, type: 'COST', totalMinor: 5000 }],
+            },
+            '2026-10',
+            {
+              totalIncomeMinor: 4200000,
+              totalOutcomeMinor: 32000,
+              balanceMinor: 4168000,
+              byCategory: [{ category: groceries, type: 'COST', totalMinor: 32000 }],
+            },
+          ),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      const yearPanel = screen.getByRole('region', { name: '2026' });
+      expect(within(yearPanel).getByRole('group', { name: '2026 totals' })).toBeInTheDocument();
+      expect(totalsCard('2026', 'Income')).toHaveTextContent('$42,000.00');
+      expect(totalsCard('2026', 'Income')).toHaveClass('amount--earning');
+      expect(totalsCard('2026', 'Outcome')).toHaveTextContent('$320.00');
+      expect(totalsCard('2026', 'Outcome')).toHaveClass('amount--cost');
+      expect(totalsCard('2026', 'Balance')).toHaveTextContent('$41,680.00');
+
+      expect(totalsCard('October 2026', 'Income')).toHaveTextContent('$3,500.00');
+      expect(totalsCard('October 2026', 'Outcome')).toHaveTextContent('$50.00');
+      expect(screen.getByTestId('balance')).toHaveTextContent('$3,450.00');
+    });
+
+    it('marks a negative yearly balance', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [dashboardMock({}, '2026-10', { totalIncomeMinor: 1000, totalOutcomeMinor: 2500, balanceMinor: -1500 })],
+      });
+      await screen.findByTestId('balance');
+
+      expect(totalsCard('2026', 'Balance')).toHaveTextContent('-$15.00');
+      expect(totalsCard('2026', 'Balance')).toHaveClass('amount--negative');
+    });
+
+    it('keeps the same figures after switching to earnings', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({}, '2026-10', {
+            totalIncomeMinor: 4200000,
+            totalOutcomeMinor: 32000,
+            balanceMinor: 4168000,
+            byCategory: [
+              { category: groceries, type: 'COST', totalMinor: 32000 },
+              { category: salary, type: 'EARNING', totalMinor: 4200000 },
+            ],
+          }),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      expect(totalsCard('2026', 'Income')).toHaveTextContent('$42,000.00');
+      expect(totalsCard('2026', 'Outcome')).toHaveTextContent('$320.00');
+      expect(totalsCard('2026', 'Balance')).toHaveTextContent('$41,680.00');
+    });
+
+    it('shows the totals alongside an empty yearly chart', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock({}, '2026-10', {
+            totalIncomeMinor: 350000,
+            balanceMinor: 350000,
+            byCategory: [{ category: salary, type: 'EARNING', totalMinor: 350000 }],
+          }),
+        ],
+      });
+
+      expect(await screen.findByText('No costs recorded this year')).toBeInTheDocument();
+      expect(totalsCard('2026', 'Income')).toHaveTextContent('$3,500.00');
+      expect(totalsCard('2026', 'Outcome')).toHaveTextContent('$0.00');
+      expect(totalsCard('2026', 'Balance')).toHaveTextContent('$3,500.00');
+    });
+
+    it('follows the year when stepping from January to December', async () => {
+      renderPage(<DashboardPage />, {
+        route: '/?month=2026-01',
+        mocks: [
+          dashboardMock({}, '2026-01', { totalIncomeMinor: 100000, balanceMinor: 100000 }),
+          dashboardMock({}, '2025-12', { totalIncomeMinor: 900000, totalOutcomeMinor: 400000, balanceMinor: 500000 }),
+        ],
+      });
+      await screen.findByRole('group', { name: '2026 totals' });
+      expect(totalsCard('2026', 'Income')).toHaveTextContent('$1,000.00');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+
+      await screen.findByRole('group', { name: '2025 totals' });
+      expect(totalsCard('2025', 'Income')).toHaveTextContent('$9,000.00');
+      expect(totalsCard('2025', 'Outcome')).toHaveTextContent('$4,000.00');
+      expect(totalsCard('2025', 'Balance')).toHaveTextContent('$5,000.00');
+    });
+  });
+
+  describe('monthly balance chart', () => {
+    /** The plotted points, as the chart's accessible list reads them, e.g. "March: -$19.99". */
+    function balanceValues(year: number) {
+      const list = screen.getByRole('list', { name: `Monthly balance ${year} values` });
+      return within(list)
+        .queryAllByRole('listitem')
+        .map((item) => item.textContent);
+    }
+
+    const year2026 = { byMonth: yearMonths(2026, { 1: 350000, 3: -1999 }) };
+
+    it('is in the monthly panel, below the breakdown, and not in the yearly panel', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [
+          dashboardMock(
+            { totalOutcomeMinor: 5000, byCategory: [{ category: groceries, type: 'COST', totalMinor: 5000 }] },
+            '2026-10',
+            year2026,
+          ),
+        ],
+      });
+      await screen.findByTestId('balance');
+
+      const monthPanel = screen.getByRole('region', { name: 'October 2026' });
+      const chart = within(monthPanel).getByRole('region', { name: 'Monthly balance 2026' });
+      expect(within(chart).getByRole('heading', { name: 'Monthly balance 2026' })).toBeInTheDocument();
+      const breakdown = within(monthPanel).getByRole('list', { name: 'October 2026 breakdown' });
+      expect(breakdown.compareDocumentPosition(chart) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+      const yearPanel = screen.getByRole('region', { name: '2026' });
+      expect(within(yearPanel).queryByRole('region', { name: /Monthly balance/ })).not.toBeInTheDocument();
+    });
+
+    it("plots each month's balance up to the current month", async () => {
+      renderPage(<DashboardPage />, { mocks: [dashboardMock({}, '2026-10', year2026)] });
+      await screen.findByTestId('balance');
+
+      // Today is 20 October 2026, so November and December have no points.
+      expect(balanceValues(2026)).toEqual([
+        'January: $3,500.00',
+        'February: $0.00',
+        'March: -$19.99',
+        'April: $0.00',
+        'May: $0.00',
+        'June: $0.00',
+        'July: $0.00',
+        'August: $0.00',
+        'September: $0.00',
+        'October: $0.00',
+      ]);
+    });
+
+    it('is shown when the monthly panel shows its empty state', async () => {
+      renderPage(<DashboardPage />, { mocks: [dashboardMock({}, '2026-10', year2026)] });
+      await screen.findByTestId('balance');
+
+      const monthPanel = screen.getByRole('region', { name: 'October 2026' });
+      expect(within(monthPanel).getByText('No costs recorded this month')).toBeInTheDocument();
+      expect(within(monthPanel).getByRole('region', { name: 'Monthly balance 2026' })).toBeInTheDocument();
+    });
+
+    it('does not follow the Costs/Earnings switch', async () => {
+      renderPage(<DashboardPage />, { mocks: [dashboardMock({}, '2026-10', year2026)] });
+      await screen.findByTestId('balance');
+      const before = balanceValues(2026);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      expect(balanceValues(2026)).toEqual(before);
+    });
+
+    it('keeps the same year while stepping within it', async () => {
+      renderPage(<DashboardPage />, {
+        route: '/?month=2026-10',
+        mocks: [dashboardMock({}, '2026-10', year2026), dashboardMock({}, '2026-09', year2026)],
+      });
+      await screen.findByTestId('balance');
+      const before = balanceValues(2026);
+
+      await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+      const septemberPanel = await screen.findByRole('region', { name: 'September 2026' });
+
+      expect(within(septemberPanel).getByRole('heading', { name: 'Monthly balance 2026' })).toBeInTheDocument();
+      expect(balanceValues(2026)).toEqual(before);
+    });
+
+    it('follows the year when stepping from January to December, plotting all twelve months of a past year', async () => {
+      renderPage(<DashboardPage />, {
+        route: '/?month=2026-01',
+        mocks: [
+          dashboardMock({}, '2026-01', year2026),
+          dashboardMock({}, '2025-12', { byMonth: yearMonths(2025, { 12: 5000 }) }),
+        ],
+      });
+      await screen.findByRole('heading', { name: 'Monthly balance 2026' });
+
+      await userEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+
+      expect(await screen.findByRole('heading', { name: 'Monthly balance 2025' })).toBeInTheDocument();
+      const values = balanceValues(2025);
+      expect(values).toHaveLength(12);
+      expect(values[11]).toBe('December: $50.00');
+    });
+
+    it('has no points for a future year', async () => {
+      renderPage(<DashboardPage />, {
+        route: '/?month=2027-01',
+        mocks: [dashboardMock({}, '2027-01', { byMonth: yearMonths(2027) })],
+      });
+
+      expect(await screen.findByRole('heading', { name: 'Monthly balance 2027' })).toBeInTheDocument();
+      expect(balanceValues(2027)).toEqual([]);
+    });
+  });
+
+  describe('monthly totals', () => {
+    it('shows the month totals in the monthly panel, under its heading', async () => {
+      renderPage(<DashboardPage />, { mocks: [mixedMonth] });
+      await screen.findByTestId('balance');
+
+      const monthPanel = screen.getByRole('region', { name: 'October 2026' });
+      const totals = within(monthPanel).getByRole('group', { name: 'October 2026 totals' });
+      expect(totalsCard('October 2026', 'Income')).toHaveTextContent('$3,500.00');
+      expect(totalsCard('October 2026', 'Outcome')).toHaveTextContent('$170.00');
+      expect(totalsCard('October 2026', 'Balance')).toHaveTextContent('$3,330.00');
+      expect(within(totals).getByTestId('balance')).toBeInTheDocument();
+      // Heading first, then the totals, as in the yearly panel.
+      expect(within(monthPanel).getByRole('heading', { name: 'October 2026' }).nextElementSibling).toBe(totals);
+
+      // Every totals group now sits inside a chart panel; none is above the charts.
+      for (const group of screen.getAllByRole('group', { name: / totals$/ })) {
+        expect(group.closest('section.chart')).not.toBeNull();
+      }
+    });
+
+    it('keeps the month totals after switching to earnings', async () => {
+      renderPage(<DashboardPage />, { mocks: [mixedMonth] });
+      await screen.findByTestId('balance');
+
+      await userEvent.click(screen.getByRole('button', { name: 'Earnings' }));
+
+      expect(totalsCard('October 2026', 'Income')).toHaveTextContent('$3,500.00');
+      expect(totalsCard('October 2026', 'Outcome')).toHaveTextContent('$170.00');
+      expect(totalsCard('October 2026', 'Balance')).toHaveTextContent('$3,330.00');
+    });
+
+    it('shows the month totals alongside an empty monthly chart', async () => {
+      renderPage(<DashboardPage />, {
+        mocks: [dashboardMock({ totalIncomeMinor: 350000, balanceMinor: 350000, byCategory: [] })],
+      });
+
+      expect(await screen.findByText('No costs recorded this month')).toBeInTheDocument();
+      expect(totalsCard('October 2026', 'Income')).toHaveTextContent('$3,500.00');
+      expect(totalsCard('October 2026', 'Outcome')).toHaveTextContent('$0.00');
+      expect(totalsCard('October 2026', 'Balance')).toHaveTextContent('$3,500.00');
+    });
+  });
+});
+
+###src/pages/ImportPage.test.tsx
+import { describe, expect, it } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { MockedResponse } from '@apollo/client/testing';
+import { GraphQLError } from 'graphql';
+import { ImportPage } from './ImportPage';
+import {
+  IMPORT_TRANSACTIONS,
+  PREVIEW_IMPORT,
+  type Category,
+  type ImportPreview,
+  type ImportRow,
+  type TransactionInput,
+} from '../graphql/operations';
+import { renderPage } from '../test/render';
+import { groceries } from '../test/fixtures';
+
+const gas: Category = { id: '15', name: 'TR - Gas' };
+const lottery: Category = { id: '26', name: 'EN - Lottery' };
+
+function row(overrides: Partial<ImportRow> & { line: number }): ImportRow {
+  return {
+    date: '2026-09-04',
+    amountMinor: 5710,
+    sourceCategory: '行-汽油',
+    category: gas,
+    type: 'COST',
+    note: null,
+    errors: [],
+    possibleDuplicate: false,
+    ...overrides,
+  };
+}
+
+function preview(rows: ImportRow[]): ImportPreview {
+  const valid = rows.filter((r) => r.errors.length === 0);
+  return {
+    rows,
+    validCount: valid.length,
+    invalidCount: rows.length - valid.length,
+    duplicateCount: valid.filter((r) => r.possibleDuplicate).length,
+  };
+}
+
+function previewMock(csv: string, result: ImportPreview): MockedResponse {
+  return { request: { query: PREVIEW_IMPORT, variables: { csv } }, result: { data: { previewImport: result } } };
+}
+
+function importMock(input: TransactionInput[], importedCount = input.length): MockedResponse {
+  return {
+    request: { query: IMPORT_TRANSACTIONS, variables: { input } },
+    result: { data: { importTransactions: { importedCount } } },
+  };
+}
+
+const input = (r: ImportRow): TransactionInput => ({
+  type: r.type!,
+  amountMinor: r.amountMinor!,
+  date: r.date!,
+  categoryId: r.category!.id,
+  note: r.note,
+});
+
+const CSV = '2026/9/4,$57.10,行-汽油\n2026/9/5,$124.01,食-食材\n';
+const validRows = [
+  row({ line: 1 }),
+  row({ line: 2, date: '2026-09-05', amountMinor: 12401, sourceCategory: '食-食材', category: groceries }),
+];
+
+async function choose(content: BlobPart, name = 'september.csv') {
+  const user = userEvent.setup();
+  await user.upload(screen.getByLabelText('CSV file'), new File([content], name, { type: 'text/csv' }));
+  return user;
+}
+
+const importButton = () => screen.getByRole('button', { name: /^Import \d+ rows?$/ });
+
+/** The preview grid's data rows on the current page, without its header row. */
+const gridRows = () => screen.getAllByRole('row').filter((r) => r.hasAttribute('data-id'));
+
+describe('ImportPage', () => {
+  it('previews a valid file with mapped categories and enables Import', async () => {
+    renderPage(<ImportPage />, { mocks: [previewMock(CSV, preview(validRows))] });
+
+    await choose(CSV);
+
+    expect(await screen.findByText('TR - Gas')).toBeInTheDocument();
+    expect(screen.getByText('行-汽油')).toBeInTheDocument();
+    expect(screen.getByText('FO - Groceries')).toBeInTheDocument();
+    const summary = screen.getByRole('status', { name: 'Import summary' });
+    expect(within(summary).getByText('2 valid')).toBeInTheDocument();
+    expect(within(summary).getByText('0 invalid')).toBeInTheDocument();
+    expect(within(summary).getByText(/costs \$181\.11/)).toBeInTheDocument();
+    expect(importButton()).toBeEnabled();
+    expect(importButton()).toHaveTextContent('Import 2 rows');
+  });
+
+  it('reads a GB18030 file as Chinese text', async () => {
+    // "2026/9/5,124.01,食-食材" in GB18030.
+    const bytes = Uint8Array.from([
+      0x32, 0x30, 0x32, 0x36, 0x2f, 0x39, 0x2f, 0x35, 0x2c, 0x31, 0x32, 0x34, 0x2e, 0x30, 0x31, 0x2c, 0xca, 0xb3, 0x2d,
+      0xca, 0xb3, 0xb2, 0xc4,
+    ]);
+    const mapped = row({ line: 1, date: '2026-09-05', amountMinor: 12401, sourceCategory: '食-食材', category: groceries });
+    renderPage(<ImportPage />, { mocks: [previewMock('2026/9/5,124.01,食-食材', preview([mapped]))] });
+
+    await choose(bytes, 'excel.csv');
+
+    expect(await screen.findByText('FO - Groceries')).toBeInTheDocument();
+    expect(screen.getByText('食-食材')).toBeInTheDocument();
+  });
+
+  it('shows invalid rows and disables Import', async () => {
+    const rows = [
+      row({ line: 1 }),
+      row({ line: 7, sourceCategory: '住-水电', category: null, type: null, errors: ['category: "住-水电" is not a known category'] }),
+    ];
+    renderPage(<ImportPage />, { mocks: [previewMock(CSV, preview(rows))] });
+
+    await choose(CSV);
+
+    expect(await screen.findByText('category: "住-水电" is not a known category')).toBeInTheDocument();
+    expect(within(screen.getByRole('status', { name: 'Import summary' })).getByText('1 invalid')).toBeInTheDocument();
+    expect(importButton()).toBeDisabled();
+  });
+
+  it('leaves possible duplicates out unless included, then imports the chosen rows', async () => {
+    const rows = [
+      row({ line: 1 }),
+      row({ line: 2, amountMinor: 700, sourceCategory: '娱-彩票', category: lottery, possibleDuplicate: true }),
+      row({ line: 3, amountMinor: 100, sourceCategory: '娱-彩票', category: lottery, possibleDuplicate: true }),
+    ];
+    renderPage(<ImportPage />, {
+      mocks: [previewMock(CSV, preview(rows)), importMock([input(rows[0]), input(rows[2])])],
+    });
+
+    const user = await choose(CSV);
+    expect(await screen.findByText('Import 1 row')).toBeInTheDocument();
+
+    await user.click(screen.getByLabelText('Include line 3'));
+    expect(importButton()).toHaveTextContent('Import 2 rows');
+    await user.click(importButton());
+
+    const done = await screen.findByText(/Imported 2 transactions/);
+    expect(within(done.closest('[role="status"]') as HTMLElement).getByRole('link')).toHaveAttribute(
+      'href',
+      '/transactions?month=2026-09&type=ALL',
+    );
+    expect(screen.queryByRole('status', { name: 'Import summary' })).not.toBeInTheDocument();
+  });
+
+  it('keeps the preview when the import fails', async () => {
+    renderPage(<ImportPage />, {
+      mocks: [
+        previewMock(CSV, preview(validRows)),
+        {
+          request: { query: IMPORT_TRANSACTIONS, variables: { input: validRows.map(input) } },
+          result: { errors: [new GraphQLError("entry 1, categoryId: Category '2' does not exist")] },
+        },
+      ],
+    });
+
+    const user = await choose(CSV);
+    await user.click(await screen.findByRole('button', { name: 'Import 2 rows' }));
+
+    expect(await screen.findByText(/Category '2' does not exist/)).toBeInTheDocument();
+    expect(screen.getByText('TR - Gas')).toBeInTheDocument();
+    await waitFor(() => expect(importButton()).toBeEnabled());
+  });
+
+  it('shows a file-level error from the preview', async () => {
+    renderPage(<ImportPage />, {
+      mocks: [
+        {
+          request: { query: PREVIEW_IMPORT, variables: { csv: '日期,金额,目录\n' } },
+          result: { errors: [new GraphQLError('The file has no rows to import')] },
+        },
+      ],
+    });
+
+    await choose('日期,金额,目录\n', 'empty.csv');
+
+    expect(await screen.findByText('The file has no rows to import')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^Import/ })).not.toBeInTheDocument();
+  });
+
+  it('previews a large file 100 rows per page and offers 500 per page', async () => {
+    const csv = 'large.csv';
+    const rows = Array.from({ length: 600 }, (_, index) => row({ line: index + 1, note: `Row ${index + 1}` }));
+    renderPage(<ImportPage />, { mocks: [previewMock(csv, preview(rows))] });
+
+    await choose(csv);
+
+    expect(await screen.findByText('Row 1')).toBeInTheDocument();
+    expect(gridRows()).toHaveLength(100);
+    expect(gridRows()[99]).toHaveTextContent('Row 100');
+    expect(within(screen.getByRole('status', { name: 'Import summary' })).getByText('600 valid')).toBeInTheDocument();
+
+    await userEvent.click(screen.getByRole('combobox', { name: /rows per page/i }));
+    await userEvent.click(await screen.findByRole('option', { name: '500' }));
+
+    await waitFor(() => expect(gridRows()).toHaveLength(500));
+    expect(gridRows()[499]).toHaveTextContent('Row 500');
+  });
+
+  it('filters the preview by status without changing the summary or the import', async () => {
+    const valid = Array.from({ length: 20 }, (_, index) => row({ line: index + 1 }));
+    const invalid = [21, 22].map((line) =>
+      row({ line, sourceCategory: '住-水电', category: null, type: null, errors: ['category: "住-水电" is not a known category'] }),
+    );
+    renderPage(<ImportPage />, { mocks: [previewMock(CSV, preview([...valid, ...invalid]))] });
+    await choose(CSV);
+    await screen.findAllByText('category: "住-水电" is not a known category');
+
+    await userEvent.click(screen.getByLabelText('Status column menu'));
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Filter' }));
+    const panel = await waitFor(() => {
+      const form = document.querySelector<HTMLElement>('.MuiDataGrid-filterForm');
+      if (!form) throw new Error('filter panel not open');
+      return form;
+    });
+    const value = within(panel).getByLabelText('Value');
+    if (value instanceof HTMLSelectElement) {
+      await userEvent.selectOptions(value, 'Invalid');
+    } else {
+      await userEvent.click(value);
+      await userEvent.click(await screen.findByRole('option', { name: 'Invalid' }));
+    }
+
+    await waitFor(() => expect(gridRows()).toHaveLength(2));
+    expect(gridRows().map((r) => r.getAttribute('data-id'))).toEqual(['21', '22']);
+    const summary = screen.getByRole('status', { name: 'Import summary' });
+    expect(within(summary).getByText('20 valid')).toBeInTheDocument();
+    expect(within(summary).getByText('2 invalid')).toBeInTheDocument();
+    expect(importButton()).toBeDisabled();
+  });
+
+  it('pins Line to the left and Status to the right', async () => {
+    renderPage(<ImportPage />, { mocks: [previewMock(CSV, preview(validRows))] });
+
+    await choose(CSV);
+
+    await screen.findByText('TR - Gas');
+    expect(screen.getByRole('columnheader', { name: /Line/ })).toHaveClass('MuiDataGrid-columnHeader--pinnedLeft');
+    expect(screen.getByRole('columnheader', { name: /Status/ })).toHaveClass('MuiDataGrid-columnHeader--pinnedRight');
+    expect(screen.getByRole('columnheader', { name: /Note/ }).querySelector('.MuiDataGrid-columnSeparator--resizable')).not.toBeNull();
+  });
+});
+
+###src/pages/LoginPage.test.tsx
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { AppProviders } from '../AppProviders';
+import { InvalidCredentialsError } from '../auth/authApi';
+import { SESSION_EXPIRED, type Auth } from '../auth/AuthProvider';
+import type { LoginState } from '../auth/RequireAuth';
+import { LocationProbe, SignedIn, signedInAuth } from '../test/render';
+import { LoginPage } from './LoginPage';
+
+function anonymous(overrides: Partial<Auth> = {}): Auth {
+  return signedInAuth({ status: 'anonymous', username: null, ...overrides });
+}
+
+function renderLogin(auth: Auth, state?: LoginState) {
+  return render(
+    <AppProviders>
+      <SignedIn auth={auth}>
+        <MemoryRouter initialEntries={[{ pathname: '/login', state }]}>
+          <Routes>
+            <Route path="/login" element={<LoginPage />} />
+            <Route path="*" element={<LocationProbe />} />
+          </Routes>
+        </MemoryRouter>
+      </SignedIn>
+    </AppProviders>,
+  );
+}
+
+const username = () => screen.getByLabelText(/Username/);
+const password = () => screen.getByLabelText(/Password/);
+const signInButton = () => screen.getByRole('button', { name: 'Sign in' });
+
+describe('LoginPage', () => {
+  it('shows username, masked password and a Sign in button', () => {
+    renderLogin(anonymous());
+
+    expect(screen.getByRole('heading', { name: 'Sign in' })).toBeInTheDocument();
+    expect(username()).toHaveAttribute('type', 'text');
+    expect(password()).toHaveAttribute('type', 'password');
+    expect(signInButton()).toBeEnabled();
+    expect(screen.queryByRole('navigation', { name: 'Main' })).not.toBeInTheDocument();
+  });
+
+  it('signs in with the entered credentials', async () => {
+    const auth = anonymous();
+    renderLogin(auth);
+
+    await userEvent.type(username(), 'eric.liu');
+    await userEvent.type(password(), 'admin');
+    await userEvent.click(signInButton());
+
+    expect(auth.login).toHaveBeenCalledWith('eric.liu', 'admin');
+  });
+
+  it('submits when Enter is pressed in a field', async () => {
+    const auth = anonymous();
+    renderLogin(auth);
+
+    await userEvent.type(username(), 'eric.liu');
+    await userEvent.type(password(), 'admin{Enter}');
+
+    expect(auth.login).toHaveBeenCalledWith('eric.liu', 'admin');
+  });
+
+  it('keeps the username, clears the password and explains a failed sign-in', async () => {
+    const auth = anonymous({ login: vi.fn(async () => Promise.reject(new InvalidCredentialsError())) });
+    renderLogin(auth);
+
+    await userEvent.type(username(), 'eric.liu');
+    await userEvent.type(password(), 'wrong');
+    await userEvent.click(signInButton());
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Invalid username or password');
+    expect(username()).toHaveValue('eric.liu');
+    expect(password()).toHaveValue('');
+    expect(signInButton()).toBeEnabled();
+  });
+
+  it('reports a sign-in that failed for another reason', async () => {
+    renderLogin(anonymous({ login: vi.fn(async () => Promise.reject(new Error('HTTP 500'))) }));
+
+    await userEvent.type(username(), 'eric.liu');
+    await userEvent.type(password(), 'admin{Enter}');
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Could not sign in. Please try again.');
+  });
+
+  it('marks empty fields as required without sending a request', async () => {
+    const auth = anonymous();
+    renderLogin(auth);
+
+    await userEvent.click(signInButton());
+
+    expect(auth.login).not.toHaveBeenCalled();
+    expect(username()).toHaveAttribute('aria-invalid', 'true');
+    expect(password()).toHaveAttribute('aria-invalid', 'true');
+
+    await userEvent.type(username(), 'eric.liu');
+    await userEvent.click(signInButton());
+
+    expect(auth.login).not.toHaveBeenCalled();
+    expect(username()).toHaveAttribute('aria-invalid', 'false');
+    expect(password()).toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('disables Sign in while signing in', async () => {
+    let finish: () => void = () => {};
+    const auth = anonymous({ login: vi.fn(() => new Promise<void>((resolve) => (finish = resolve))) });
+    renderLogin(auth);
+
+    await userEvent.type(username(), 'eric.liu');
+    await userEvent.type(password(), 'admin');
+    await userEvent.click(signInButton());
+
+    expect(signInButton()).toBeDisabled();
+    finish();
+  });
+
+  it('shows why the user was signed out', () => {
+    renderLogin(anonymous({ notice: SESSION_EXPIRED }));
+
+    expect(screen.getByText(SESSION_EXPIRED)).toBeInTheDocument();
+  });
+
+  it('sends an already signed-in user to the Dashboard', async () => {
+    renderLogin(signedInAuth());
+
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent(/^\/$/));
+  });
+
+  it('returns a signed-in user to the page they asked for', async () => {
+    renderLogin(signedInAuth(), { from: { pathname: '/transactions', search: '?month=2026-03' } });
+
+    await waitFor(() => expect(screen.getByTestId('location')).toHaveTextContent('/transactions?month=2026-03'));
+  });
+
+  it('shows a loading indicator while the session is being checked', () => {
+    renderLogin(anonymous({ status: 'loading' }));
+
+    expect(screen.getByRole('status')).toHaveTextContent('Loading');
+  });
+});
+
+###src/pages/MonthlyListPage.test.tsx
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { MockedResponse } from '@apollo/client/testing';
+import { MonthlyListPage } from './MonthlyListPage';
+import { DELETE_TRANSACTION, TRANSACTIONS_QUERY, type Transaction, type TransactionType } from '../graphql/operations';
+import { renderPage } from '../test/render';
+import { salary, transaction, utilities } from '../test/fixtures';
+
+function listMock(type: TransactionType | null, transactions: Transaction[], month = '2026-10'): MockedResponse {
+  return {
+    request: { query: TRANSACTIONS_QUERY, variables: { month, type } },
+    result: { data: { transactions } },
+  };
+}
+
+const newer = transaction({ id: '2', date: '2026-10-12', amountMinor: 4500, note: 'Market' });
+const older = transaction({ id: '1', date: '2026-10-03', amountMinor: 1999 });
+const earning = transaction({ id: '3', type: 'EARNING', date: '2026-10-15', amountMinor: 350000, category: salary });
+
+/** The grid's data rows on the current page, without its header row. */
+function rows() {
+  return screen.getAllByRole('row').filter((row) => row.hasAttribute('data-id'));
+}
+
+/** `count` costs, newest first, each with a distinct date-ordered id and note. */
+function manyCosts(count: number) {
+  return Array.from({ length: count }, (_, index) =>
+    transaction({ id: String(1000 + count - index), note: `Cost ${index + 1}`, amountMinor: 100 + index }),
+  );
+}
+
+async function goToNextPage() {
+  await userEvent.click(screen.getByRole('button', { name: /next page/i }));
+}
+
+/** Opens a column's menu and chooses Filter. The menu button stays invisible until hover, so it is found by its label rather than its role. */
+async function openFilter(column: string) {
+  await userEvent.click(screen.getByLabelText(`${column} column menu`));
+  await userEvent.click(await screen.findByRole('menuitem', { name: 'Filter' }));
+  return waitFor(() => {
+    const form = document.querySelector<HTMLElement>('.MuiDataGrid-filterForm');
+    if (!form) throw new Error('filter panel not open');
+    return form;
+  });
+}
+
+/** Picks an option in one of the filter panel's selects, whether it renders as a native or an MUI select. */
+async function choose(panel: HTMLElement, label: string, option: string) {
+  const select = within(panel).getByLabelText(label);
+  if (select instanceof HTMLSelectElement) {
+    await userEvent.selectOptions(select, option);
+  } else {
+    await userEvent.click(select);
+    await userEvent.click(await screen.findByRole('option', { name: option }));
+  }
+}
+
+/** The formatted amount shown in each row, in display order. */
+function amounts() {
+  return rows().map((row) => within(row).getByText(/^\$/).textContent);
+}
+
+function header(name: RegExp) {
+  return screen.getByRole('columnheader', { name });
+}
+
+/** Clicks a column header while holding Shift, which adds it to the current sort. */
+async function shiftClick(element: Element) {
+  const user = userEvent.setup();
+  await user.keyboard('{Shift>}');
+  await user.click(element);
+  await user.keyboard('{/Shift}');
+}
+
+describe('MonthlyListPage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 20, 12, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it('lists only costs for the current month by default, newest first', async () => {
+    renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', [newer, older])] });
+
+    await screen.findByText('Market');
+    expect(screen.getByRole('button', { name: 'Costs' })).toHaveAttribute('aria-pressed', 'true');
+    const [first, second] = rows();
+    expect(first).toHaveTextContent('2026-10-12');
+    expect(first).toHaveTextContent('FO - Groceries');
+    expect(first).toHaveTextContent('$45.00');
+    expect(second).toHaveTextContent('2026-10-03');
+    expect(within(first).getByRole('link', { name: 'Edit' })).toHaveAttribute('href', '/transactions/2/edit');
+  });
+
+  it('shows both costs and earnings when "All" is selected', async () => {
+    renderPage(<MonthlyListPage />, {
+      route: '/transactions',
+      path: '/transactions',
+      mocks: [listMock('COST', [newer, older]), listMock(null, [earning, newer, older])],
+    });
+    await screen.findByText('Market');
+
+    await userEvent.click(screen.getByRole('button', { name: 'All' }));
+
+    await screen.findByText('IN - Sa');
+    const all = rows();
+    expect(all).toHaveLength(3);
+    expect(all[0]).toHaveTextContent('Earning');
+    expect(all[0]).toHaveTextContent('$3,500.00');
+    expect(all[1]).toHaveTextContent('Cost');
+  });
+
+  it('deletes a transaction after confirmation in the dialog', async () => {
+    renderPage(<MonthlyListPage />, {
+      route: '/transactions',
+      path: '/transactions',
+      mocks: [
+        listMock('COST', [newer, older]),
+        { request: { query: DELETE_TRANSACTION, variables: { id: '1' } }, result: { data: { deleteTransaction: true } } },
+        listMock('COST', [newer]),
+      ],
+    });
+    await screen.findByText('Market');
+
+    await userEvent.click(within(rows()[1]).getByRole('button', { name: 'Delete' }));
+
+    const dialog = await screen.findByRole('dialog', { name: 'Delete transaction?' });
+    expect(dialog).toHaveTextContent('Delete this cost of $19.99?');
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Delete' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rows()[0]).toHaveTextContent('Market');
+  });
+
+  it('does nothing when the delete is cancelled in the dialog', async () => {
+    // No delete mock: a mutation would fail and show the error alert.
+    renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', [newer, older])] });
+    await screen.findByText('Market');
+
+    await userEvent.click(within(rows()[1]).getByRole('button', { name: 'Delete' }));
+    const dialog = await screen.findByRole('dialog', { name: 'Delete transaction?' });
+    await userEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(rows()).toHaveLength(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('shows 50 transactions per page and pages through the rest', async () => {
+    const costs = manyCosts(60);
+    renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', costs)] });
+    await screen.findByText('Cost 1');
+
+    expect(rows()).toHaveLength(50);
+    expect(rows()[0]).toHaveTextContent('Cost 1');
+    expect(rows()[49]).toHaveTextContent('Cost 50');
+
+    await goToNextPage();
+
+    expect(rows()).toHaveLength(10);
+    expect(rows()[0]).toHaveTextContent('Cost 51');
+    expect(rows()[9]).toHaveTextContent('Cost 60');
+  });
+
+  it('returns to the first page when the filter changes', async () => {
+    const costs = manyCosts(60);
+    renderPage(<MonthlyListPage />, {
+      route: '/transactions',
+      path: '/transactions',
+      mocks: [listMock('COST', costs), listMock(null, [earning, ...costs])],
+    });
+    await screen.findByText('Cost 1');
+    await goToNextPage();
+    expect(rows()[0]).toHaveTextContent('Cost 51');
+
+    await userEvent.click(screen.getByRole('button', { name: 'All' }));
+
+    await screen.findByText('IN - Sa');
+    expect(rows()).toHaveLength(50);
+    expect(rows()[0]).toHaveTextContent('IN - Sa');
+  });
+
+  it('sorts by amount when the Amount header is clicked, comparing exact amounts', async () => {
+    const nine = transaction({ id: '7', date: '2026-10-18', amountMinor: 900 });
+    const hundred = transaction({ id: '6', date: '2026-10-11', amountMinor: 10000 });
+    const twentyFive = transaction({ id: '5', date: '2026-10-02', amountMinor: 2500 });
+    renderPage(<MonthlyListPage />, {
+      route: '/transactions',
+      path: '/transactions',
+      mocks: [listMock('COST', [nine, hundred, twentyFive])],
+    });
+    await screen.findByText('$9.00');
+
+    // Before sorting, the server's newest-first order is kept.
+    expect(rows().map((row) => within(row).getByText(/^\$/).textContent)).toEqual(['$9.00', '$100.00', '$25.00']);
+
+    await userEvent.click(screen.getByRole('columnheader', { name: /Amount/ }));
+
+    expect(rows().map((row) => within(row).getByText(/^\$/).textContent)).toEqual(['$9.00', '$25.00', '$100.00']);
+  });
+
+  it('adds a second sort column on Shift-click and replaces the sort on a plain click', async () => {
+    const groceries30 = transaction({ id: '7', date: '2026-10-18', amountMinor: 3000 });
+    const phone20 = transaction({ id: '6', date: '2026-10-11', amountMinor: 2000, category: utilities });
+    const groceries10 = transaction({ id: '5', date: '2026-10-02', amountMinor: 1000 });
+    renderPage(<MonthlyListPage />, {
+      route: '/transactions',
+      path: '/transactions',
+      mocks: [listMock('COST', [groceries30, phone20, groceries10])],
+    });
+    await screen.findByText('$30.00');
+
+    await userEvent.click(header(/Category/));
+    await shiftClick(header(/Amount/));
+
+    // Amount alone would give $10, $20, $30; by Category first, HO's $20 comes last.
+    expect(amounts()).toEqual(['$10.00', '$30.00', '$20.00']);
+    expect(rows()[2]).toHaveTextContent('HO - Phone & Internet');
+
+    // A plain click sorts by that column alone: oldest date first.
+    await userEvent.click(header(/Date/));
+
+    expect(rows().map((row) => row.getAttribute('data-id'))).toEqual(['5', '6', '7']);
+  });
+
+  it('pins Date to the left and the actions to the right', async () => {
+    renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', [newer, older])] });
+    await screen.findByText('Market');
+
+    expect(header(/Date/)).toHaveClass('MuiDataGrid-columnHeader--pinnedLeft');
+    expect(header(/Actions/)).toHaveClass('MuiDataGrid-columnHeader--pinnedRight');
+    const [first] = rows();
+    expect(within(first).getByText('2026-10-12').closest('[role="gridcell"]')).toHaveClass('MuiDataGrid-cell--pinnedLeft');
+    expect(within(first).getByRole('link', { name: 'Edit' }).closest('[role="gridcell"]')).toHaveClass(
+      'MuiDataGrid-cell--pinnedRight',
+    );
+  });
+
+  it('lets the data columns be resized but not the actions column', async () => {
+    renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', [newer, older])] });
+    await screen.findByText('Market');
+
+    for (const name of [/Date/, /Category/, /Amount/, /Type/, /Note/]) {
+      expect(header(name).querySelector('.MuiDataGrid-columnSeparator--resizable')).not.toBeNull();
+    }
+    expect(header(/Actions/).querySelector('.MuiDataGrid-columnSeparator--resizable')).toBeNull();
+  });
+
+  it('shows an empty state with a link to add', async () => {
+    renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', [])] });
+
+    expect(await screen.findByText('No transactions match this month and filter.')).toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Add a transaction' })).toHaveAttribute('href', '/transactions/new');
+  });
+
+  it('loads the month given in the URL', async () => {
+    renderPage(<MonthlyListPage />, {
+      route: '/transactions?month=2026-09&type=EARNING',
+      path: '/transactions',
+      mocks: [listMock('EARNING', [earning], '2026-09')],
+    });
+
+    expect(await screen.findByText('IN - Sa')).toBeInTheDocument();
+    expect(screen.getByText('September 2026')).toBeInTheDocument();
+  });
+
+  describe('column menu', () => {
+    const phone = transaction({ id: '4', date: '2026-10-08', amountMinor: 900, note: 'Phone', category: utilities });
+
+    it('offers filter, hide and pin on data columns but no menu on the actions column', async () => {
+      renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', [newer, older])] });
+      await screen.findByText('Market');
+
+      expect(within(header(/Actions/)).queryByLabelText(/column menu/)).not.toBeInTheDocument();
+      await userEvent.click(screen.getByLabelText('Category column menu'));
+
+      expect(await screen.findByRole('menuitem', { name: 'Filter' })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: 'Hide column' })).toBeInTheDocument();
+      expect(screen.getByRole('menuitem', { name: 'Pin to left' })).toBeInTheDocument();
+    });
+
+    it('filters by category text and shows everything again when cleared', async () => {
+      renderPage(<MonthlyListPage />, {
+        route: '/transactions',
+        path: '/transactions',
+        mocks: [listMock('COST', [newer, phone, older])],
+      });
+      await screen.findByText('Market');
+
+      const panel = await openFilter('Category');
+      const value = within(panel).getByRole('textbox', { name: 'Value' });
+      await userEvent.type(value, 'Groceries');
+
+      await waitFor(() => expect(rows()).toHaveLength(2));
+      expect(rows().every((row) => row.textContent?.includes('FO - Groceries'))).toBe(true);
+
+      await userEvent.clear(value);
+      await waitFor(() => expect(rows()).toHaveLength(3));
+    });
+
+    it('filters amounts in dollars', async () => {
+      const hundred = transaction({ id: '6', date: '2026-10-11', amountMinor: 10000 });
+      renderPage(<MonthlyListPage />, {
+        route: '/transactions',
+        path: '/transactions',
+        mocks: [listMock('COST', [newer, hundred, phone])],
+      });
+      await screen.findByText('Market');
+
+      const panel = await openFilter('Amount');
+      await choose(panel, 'Operator', '>');
+      await userEvent.type(within(panel).getByRole('spinbutton', { name: 'Value' }), '20');
+
+      await waitFor(() => expect(amounts()).toEqual(['$45.00', '$100.00']));
+    });
+
+    it('filters by type with a choice of Cost or Earning', async () => {
+      renderPage(<MonthlyListPage />, {
+        route: '/transactions?type=ALL',
+        path: '/transactions',
+        mocks: [listMock(null, [earning, newer, older])],
+      });
+      await screen.findByText('IN - Sa');
+
+      const panel = await openFilter('Type');
+      await choose(panel, 'Value', 'Earning');
+
+      await waitFor(() => expect(rows()).toHaveLength(1));
+      expect(rows()[0]).toHaveTextContent('IN - Sa');
+    });
+
+    it('returns to the first page when a column filter is applied', async () => {
+      renderPage(<MonthlyListPage />, { route: '/transactions', path: '/transactions', mocks: [listMock('COST', manyCosts(60))] });
+      await screen.findByText('Cost 1');
+      await goToNextPage();
+      expect(rows()[0]).toHaveTextContent('Cost 51');
+
+      const panel = await openFilter('Note');
+      await userEvent.type(within(panel).getByRole('textbox', { name: 'Value' }), 'Cost');
+
+      await waitFor(() => expect(rows()[0]).toHaveTextContent('Cost 1'));
+      expect(rows()).toHaveLength(50);
+    });
+  });
+});
+
+###src/pages/TransactionFormPage.test.tsx
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import type { MockedResponse } from '@apollo/client/testing';
+import { GraphQLError } from 'graphql';
+import { TransactionFormPage } from './TransactionFormPage';
+import {
+  CATEGORIES_QUERY,
+  CREATE_TRANSACTION,
+  TRANSACTION_QUERY,
+  UPDATE_TRANSACTION,
+  type TransactionInput,
+} from '../graphql/operations';
+import { renderPage } from '../test/render';
+import { categories, salary, transaction } from '../test/fixtures';
+
+const categoriesMock: MockedResponse = {
+  request: { query: CATEGORIES_QUERY },
+  result: { data: { categories } },
+};
+
+function createMock(input: TransactionInput): MockedResponse {
+  return {
+    request: { query: CREATE_TRANSACTION, variables: { input } },
+    result: { data: { createTransaction: { id: '99', date: input.date, type: input.type } } },
+  };
+}
+
+/** Asserts the page stayed on Add with the form reset for the next entry. */
+function expectReadyForNextEntry(type: 'Cost' | 'Earning', date: string) {
+  expect(screen.queryByTestId('location')).not.toBeInTheDocument();
+  expect(screen.getByRole('heading', { name: 'Add transaction' })).toBeInTheDocument();
+  expect(screen.getByLabelText(type)).toBeChecked();
+  expect(dateInput()).toHaveValue(date);
+  expect(screen.getByLabelText('Amount')).toHaveValue('');
+  expect(screen.getByLabelText('Category')).toHaveValue('');
+  expect(screen.getByLabelText('Note (optional)')).toHaveValue('');
+  expect(screen.getByLabelText('Amount')).toHaveFocus();
+}
+
+async function fillAmount(value: string) {
+  const amount = screen.getByLabelText('Amount');
+  await userEvent.clear(amount);
+  await userEvent.type(amount, value);
+}
+
+/**
+ * The date picker's hidden input, which holds the chosen date as `YYYY-MM-DD`. "Date" also labels the
+ * picker's group of editable sections, so the input is picked out by its tag.
+ */
+function dateInput() {
+  return screen.getAllByLabelText('Date').find((element) => element.tagName === 'INPUT') as HTMLInputElement;
+}
+
+/** Types a date into the picker section by section, digits only, as MUI X's testing guide describes. */
+async function typeDate(date: string) {
+  const sections = screen.getByRole('group', { name: 'Date' });
+  await userEvent.click(within(sections).getByRole('spinbutton', { name: 'Year' }));
+  await userEvent.keyboard(date.replace(/-/g, ''));
+}
+
+describe('TransactionFormPage', () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date(2026, 9, 20, 12, 0, 0));
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('adds a cost and stays on the page ready for the next entry', async () => {
+    renderPage(<TransactionFormPage />, {
+      route: '/transactions/new',
+      path: '/transactions/new',
+      mocks: [
+        categoriesMock,
+        createMock({ type: 'COST', amountMinor: 1999, date: '2026-10-20', categoryId: '1', note: null }),
+      ],
+    });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    expect(screen.getByLabelText('Cost')).toBeChecked();
+    expect(dateInput()).toHaveValue('2026-10-20');
+    await fillAmount('19.99');
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'FO - Groceries');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    const confirmation = await screen.findByRole('status');
+    expect(confirmation).toHaveTextContent('Saved $19.99 FO - Groceries on 2026-10-20.');
+    expect(screen.getByRole('link', { name: 'View in list' })).toHaveAttribute(
+      'href',
+      '/transactions?month=2026-10&type=COST',
+    );
+    expectReadyForNextEntry('Cost', '2026-10-20');
+  });
+
+  it('adds an earning', async () => {
+    renderPage(<TransactionFormPage />, {
+      route: '/transactions/new',
+      path: '/transactions/new',
+      mocks: [
+        categoriesMock,
+        createMock({ type: 'EARNING', amountMinor: 350000, date: '2026-10-20', categoryId: '10', note: 'October pay' }),
+      ],
+    });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    await userEvent.click(screen.getByLabelText('Earning'));
+    await fillAmount('3500');
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'IN - Sa');
+    await userEvent.type(screen.getByLabelText('Note (optional)'), 'October pay');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByRole('status')).toHaveTextContent('Saved $3,500.00 IN - Sa on 2026-10-20.');
+    expect(screen.getByRole('link', { name: 'View in list' })).toHaveAttribute(
+      'href',
+      '/transactions?month=2026-10&type=EARNING',
+    );
+    expectReadyForNextEntry('Earning', '2026-10-20');
+  });
+
+  it('keeps the chosen date for several entries in a row', async () => {
+    renderPage(<TransactionFormPage />, {
+      route: '/transactions/new',
+      path: '/transactions/new',
+      mocks: [
+        categoriesMock,
+        createMock({ type: 'COST', amountMinor: 1999, date: '2026-10-05', categoryId: '1', note: null }),
+        createMock({ type: 'COST', amountMinor: 500, date: '2026-10-05', categoryId: '2', note: null }),
+      ],
+    });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    await typeDate('2026-10-05');
+    await fillAmount('19.99');
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'FO - Groceries');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    expect(await screen.findByRole('status')).toHaveTextContent('Saved $19.99 FO - Groceries on 2026-10-05.');
+    expectReadyForNextEntry('Cost', '2026-10-05');
+
+    await userEvent.type(screen.getByLabelText('Amount'), '5');
+    // By value: user-event matches option text via innerHTML, where "&" is escaped.
+    await userEvent.selectOptions(screen.getByLabelText('Category'), '2');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText('Saved $5.00 HO - Phone & Internet on 2026-10-05.', { exact: false })).toBeInTheDocument();
+    expectReadyForNextEntry('Cost', '2026-10-05');
+  });
+
+  it('clears the confirmation when the next entry is started', async () => {
+    renderPage(<TransactionFormPage />, {
+      route: '/transactions/new',
+      path: '/transactions/new',
+      mocks: [
+        categoriesMock,
+        createMock({ type: 'COST', amountMinor: 1999, date: '2026-10-20', categoryId: '1', note: null }),
+      ],
+    });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+    await fillAmount('19.99');
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'FO - Groceries');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await screen.findByRole('status');
+
+    await userEvent.type(screen.getByLabelText('Amount'), '7');
+
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('pre-fills an existing transaction and saves it as an update', async () => {
+    const existing = transaction({ id: '7', type: 'EARNING', amountMinor: 5005, date: '2026-09-30', note: 'Gift', category: salary });
+    const input: TransactionInput = { type: 'EARNING', amountMinor: 6000, date: '2026-09-30', categoryId: '10', note: 'Gift' };
+    renderPage(<TransactionFormPage id="7" />, {
+      route: '/transactions/7/edit',
+      path: '/transactions/:id/edit',
+      mocks: [
+        categoriesMock,
+        { request: { query: TRANSACTION_QUERY, variables: { id: '7' } }, result: { data: { transaction: existing } } },
+        {
+          request: { query: UPDATE_TRANSACTION, variables: { id: '7', input } },
+          result: { data: { updateTransaction: { ...existing, amountMinor: 6000 } } },
+        },
+      ],
+    });
+
+    await screen.findByRole('heading', { name: 'Edit transaction' });
+    expect(screen.getByLabelText('Earning')).toBeChecked();
+    expect(screen.getByLabelText('Amount')).toHaveValue('50.05');
+    expect(dateInput()).toHaveValue('2026-09-30');
+    expect(screen.getByLabelText('Category')).toHaveValue('10');
+    expect(screen.getByLabelText('Note (optional)')).toHaveValue('Gift');
+
+    await fillAmount('60');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByTestId('location')).toHaveTextContent('/transactions?month=2026-09&type=EARNING');
+  });
+
+  it.each([
+    ['0', 'Enter an amount greater than 0'],
+    ['-5', 'Enter a positive number, e.g. 19.99'],
+    ['1.999', 'Use at most two decimal places'],
+    ['abc', 'Enter a positive number, e.g. 19.99'],
+  ])('blocks invalid amount %j on the client', async (value, message) => {
+    // No mutation mock: submitting would fail the test with an unmatched request.
+    renderPage(<TransactionFormPage />, { route: '/transactions/new', path: '/transactions/new', mocks: [categoriesMock] });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    await fillAmount(value);
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'FO - Groceries');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(screen.getByText(message)).toBeInTheDocument();
+    expect(screen.getByLabelText('Amount')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('Amount')).toHaveAccessibleDescription(message);
+    expect(screen.getByText(message)).toHaveAttribute('id', 'amount-error');
+    expect(screen.queryByTestId('location')).not.toBeInTheDocument();
+  });
+
+  it('requires a category', async () => {
+    renderPage(<TransactionFormPage />, { route: '/transactions/new', path: '/transactions/new', mocks: [categoriesMock] });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    await fillAmount('12.50');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(screen.getByText('Choose a category')).toBeInTheDocument();
+    expect(screen.queryByTestId('location')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+
+  it('shows a server validation error next to its field and keeps the input', async () => {
+    const input: TransactionInput = { type: 'COST', amountMinor: 1999, date: '2026-10-20', categoryId: '1', note: null };
+    renderPage(<TransactionFormPage />, {
+      route: '/transactions/new',
+      path: '/transactions/new',
+      mocks: [
+        categoriesMock,
+        {
+          request: { query: CREATE_TRANSACTION, variables: { input } },
+          result: {
+            errors: [
+              new GraphQLError("categoryId: Category '1' does not exist", { extensions: { field: 'categoryId' } }),
+            ],
+          },
+        },
+      ],
+    });
+    await screen.findByRole('heading', { name: 'Add transaction' });
+
+    await fillAmount('19.99');
+    await userEvent.selectOptions(screen.getByLabelText('Category'), 'FO - Groceries');
+    await userEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+    expect(await screen.findByText("Category '1' does not exist")).toBeInTheDocument();
+    expect(screen.getByLabelText('Category')).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByLabelText('Amount')).toHaveValue('19.99');
+    expect(screen.queryByTestId('location')).not.toBeInTheDocument();
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+  });
+});
+
+###src/test/fixtures.ts
+import type { Category, MonthBalance, Transaction } from '../graphql/operations';
+
+export const groceries: Category = { id: '1', name: 'FO - Groceries' };
+export const utilities: Category = { id: '2', name: 'HO - Phone & Internet' };
+export const salary: Category = { id: '10', name: 'IN - Sa' };
+
+export const categories: Category[] = [groceries, salary, utilities];
+
+export function transaction(overrides: Partial<Transaction> & { id: string }): Transaction {
+  return {
+    type: 'COST',
+    amountMinor: 1999,
+    date: '2026-10-05',
+    note: null,
+    category: groceries,
+    ...overrides,
+  };
+}
+
+/**
+ * A year summary's twelve `byMonth` entries. Months not listed in `balances` (keyed 1–12)
+ * are all zeros; a listed month's balance is put in income when positive, outcome when negative.
+ */
+export function yearMonths(year: number, balances: Record<number, number> = {}): MonthBalance[] {
+  return Array.from({ length: 12 }, (_, i) => {
+    const balanceMinor = balances[i + 1] ?? 0;
+    return {
+      month: `${year}-${String(i + 1).padStart(2, '0')}`,
+      totalIncomeMinor: Math.max(balanceMinor, 0),
+      totalOutcomeMinor: Math.max(-balanceMinor, 0),
+      balanceMinor,
+    };
+  });
+}
+
+###src/test/render.tsx
+import type { ReactElement, ReactNode } from 'react';
+import { render } from '@testing-library/react';
+import { MockedProvider, type MockedResponse } from '@apollo/client/testing';
+import { MemoryRouter, Route, Routes, useLocation } from 'react-router-dom';
+import { vi } from 'vitest';
+import { AppProviders } from '../AppProviders';
+import { AuthContext, type Auth } from '../auth/AuthProvider';
+
+/** Shows where navigation ended up, for asserting redirects. */
+export function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname + location.search}</output>;
+}
+
+/** An auth context for `eric.liu`, already signed in; pages under test don't talk to the auth API. */
+export function signedInAuth(overrides: Partial<Auth> = {}): Auth {
+  return {
+    status: 'signed-in',
+    username: 'eric.liu',
+    notice: null,
+    login: vi.fn(async () => {}),
+    logout: vi.fn(async () => {}),
+    expireSession: vi.fn(),
+    ...overrides,
+  };
+}
+
+export function SignedIn({ auth = signedInAuth(), children }: { auth?: Auth; children: ReactNode }) {
+  return <AuthContext.Provider value={auth}>{children}</AuthContext.Provider>;
+}
+
+interface Options {
+  mocks?: MockedResponse[];
+  route?: string;
+  /** Route pattern the element is mounted at, e.g. "/transactions/:id/edit". */
+  path?: string;
+}
+
+export function renderPage(element: ReactElement, { mocks = [], route = '/', path = '*' }: Options = {}) {
+  return render(
+    <AppProviders>
+      <MockedProvider mocks={mocks} addTypename={false}>
+        <SignedIn>
+          <MemoryRouter initialEntries={[route]}>
+            <Routes>
+              <Route path={path} element={element} />
+              <Route path="/transactions" element={<LocationProbe />} />
+            </Routes>
+          </MemoryRouter>
+        </SignedIn>
+      </MockedProvider>
+    </AppProviders>,
+  );
+}
+
+###src/test/setup.ts
+import '@testing-library/jest-dom/vitest';
+import { afterEach } from 'vitest';
+import { cleanup } from '@testing-library/react';
+
+afterEach(() => {
+  cleanup();
+});
+
+// jsdom has no ResizeObserver; chart components may probe for it.
+if (!('ResizeObserver' in globalThis)) {
+  class ResizeObserverStub {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+  (globalThis as unknown as { ResizeObserver: typeof ResizeObserverStub }).ResizeObserver = ResizeObserverStub;
+}
