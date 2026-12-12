@@ -35,7 +35,7 @@ BookingApp is a family ledger. It records every cent a family spends and every p
 
 - The React app talks only to the GraphQL endpoint.
 - The backend owns all business rules, including money calculations and validation.
-- The ledger is a single SQLite file, `~/.bookingapp/bookingapp.db` by default (on Windows, `C:\Users\<you>\.bookingapp\bookingapp.db`). It is the same file however the backend is started. Schema changes are managed with Flyway (`backend/src/main/resources/db/migration`). The file uses only portable types (dates as ISO text, money as integer minor units), so other SQLite readers, such as a future Android app, can open it.
+- The ledger is a single SQLite file, `~/.bookingapp/bookingapp.db` by default (on Windows, `C:\Users\<you>\.bookingapp\bookingapp.db`). It is the same file however the backend is started. Schema changes are managed with Flyway (`../BA-python/src`). The file uses only portable types (dates as ISO text, money as integer minor units), so other SQLite readers, such as a future Android app, can open it.
 
 ## Core Concepts
 
@@ -136,7 +136,7 @@ VITE_CURRENCY=USD
 
 The first time the backend starts, it creates the database file and its folder. Flyway then creates the tables and seeds the default categories. Don't create the tables by hand.
 
-Make every schema change as a new migration file (`V3__....sql`) in `backend/src/main/resources/db/migration`. Never edit a migration that has already been applied: Flyway refuses to start when an applied file's checksum changes.
+Make every schema change as a new migration file (`V3__....sql`) in `../BA-python/src`. Never edit a migration that has already been applied: Flyway refuses to start when an applied file's checksum changes.
 
 **Backing up or copying the ledger.** All your data is the one `bookingapp.db` file:
 
@@ -227,7 +227,7 @@ Open **Import** in the navigation, choose a `.csv` (or `.txt`) file, check the p
 | 住-礼品 | HO - Gifts | 健康-保险 | HE - Insurance |
 | 行-汽油 | TR - Gas | | |
 
-The mapping is in `backend/src/main/java/com/bookingapp/importing/CategoryAliases.java`.
+The mapping is in `../BA-python/src`.
 
 **What happens on Import:**
 

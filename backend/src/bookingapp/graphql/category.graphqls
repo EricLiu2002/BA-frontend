@@ -1,9 +1,0 @@
-type Query {
-    "All categories, ordered by name."
-    categories: [Category!]!
-}
-
-type Category {
-    id: ID!
-    name: String!
-}
